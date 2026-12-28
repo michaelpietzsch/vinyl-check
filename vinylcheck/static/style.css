@@ -209,7 +209,10 @@ table.results td:last-child { min-width: 16rem; }
 
 /* Record covers (Discogs) and the 31-band analyzer */
 .cover-thumb { width: 42px; height: 42px; object-fit: cover; border-radius: 4px; flex: none; background: var(--bg); }
-#records li .rec-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* Without room for a word of the title next to the grades they go below it; only a word longer than the row is broken */
+#records li { flex-wrap: wrap; }
+#records li .rec-name { flex: 1 1 6rem; min-width: 0; overflow-wrap: anywhere; }
+#records li .conds { margin-left: auto; }
 .cover-big { width: 150px; height: 150px; object-fit: cover; border-radius: 8px; flex: none; margin-right: 1rem;  }
 /* Placeholder without a cover; clicking the cover in the record view uploads one */
 .cover-none { display: flex; align-items: center; justify-content: center; text-align: center; line-height: 1.15;
