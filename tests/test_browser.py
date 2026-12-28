@@ -335,6 +335,34 @@ def test_the_limits_for_quiet_passages_and_the_size_of_a_record(page, station):
         station.api("PATCH", f"/api/records/{station.album}", {"size": "auto"})
 
 
+@pytest.mark.parametrize("lang", ["en", "de"])
+def test_no_page_is_wider_than_a_phone(browser, station, lang):
+    """On a phone every page fits the width of the screen (else it slides sideways, and the tabs with it), and the five
+    tabs stand in one line, in the longest language as well; from 760 px on they are a row of icon and label again."""
+    context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    context.set_default_timeout(15000)
+    context.add_cookies([{"name": "vc_lang", "value": lang, "url": station.base}])
+    page = context.new_page()
+    try:
+        page.goto(station.base + "/")
+        page.wait_for_selector("#pills .pill")
+        tabs = page.locator("#tabs button")
+
+        def excess():
+            return page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+
+        for width in (360, 390, 430, 600, 760):
+            page.set_viewport_size({"width": width, "height": 844})
+            assert len({round(tabs.nth(i).bounding_box()["y"]) for i in range(5)}) == 1, width
+            for mode in ("station", "record", "alignment", "jobs", "system"):
+                page.tap(f'#tabs button[data-mode="{mode}"]')
+                page.wait_for_function("id => document.getElementById(id).innerText.trim().length > 40", arg=f"main-{mode}")
+                page.wait_for_load_state("networkidle")
+                assert excess() <= 0, (width, mode)
+    finally:
+        context.close()
+
+
 def test_the_welcome_is_offered_and_can_wait(page, station):
     station.api("POST", "/api/onboarding", {"state": "open"})
     try:

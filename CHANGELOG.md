@@ -5,6 +5,15 @@ All notable changes to vinyl-check are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] – 2026-12-28
+
+### Fixed
+
+- **The tabs fit on a phone.** The row with *Overview*, *Record check* and the other tabs was wider than the screen on
+  phones and in narrow windows, most of all in German, and the whole page moved sideways. All five now stand in one
+  line, with the icon above the name, on screens from 360 px wide. A long record title without spaces no longer widens
+  the page either.
+
 ## [1.7.0] – 2026-12-28
 
 ### Added

@@ -251,6 +251,27 @@ def test_limits_in_the_configuration_file(tmp_path):
         assert c.get("/api/grading/quiet-limits").json()["values"] == {"12": OLD, "7": NEW}
 
 
+def test_a_configuration_that_counts_quiet_passages_keeps_doing_so(tmp_path):
+    """`secondary` in the configuration file: clicks and crackle in quiet passages lower the grade, together by one step
+    at most, with the limits for the size of the record; limits set in the interface leave that choice alone."""
+    f = tmp_path / "config.toml"
+    f.write_text('[grading]\nsecondary = ["clicks_quiet_per_min", "ticks_quiet_per_min"]\n')
+    cfg = replace(load(str(f)), data_dir=tmp_path / "data", state_dir=tmp_path / "state", min_free_gb=0.0)
+
+    with TestClient(create_app(cfg)) as c:
+        def overall(clicks, crackle=0.0, size=None):
+            now = c.app.state.cfg
+            m = {**CLEAN, QUIET: clicks, "ticks_quiet_per_min": crackle}
+            return grading.grade(m, analysis.record_grading({"size": size}, now.grading, now.clip_max_samples))["grade"]
+
+        assert c.get("/api/status").json()["grading"]["secondary"] == [QUIET, "ticks_quiet_per_min"]
+        assert [overall(v) for v in (45, 100, 120, 5000)] == ["NM", "NM", "VG+", "VG+"]    # from two steps worse on
+        assert overall(0, 5000) == "VG+" == overall(5000, 5000)                       # both: still one step
+        c.put("/api/grading/quiet-limits", json={"12": OLD, "7": NEW})
+        assert overall(45, size="12") == "VG+" and overall(45, size="7") == "NM"
+        assert list(c.app.state.cfg.grading.secondary) == [QUIET, "ticks_quiet_per_min"]
+
+
 def test_what_the_interface_says_about_the_grade_is_true():
     """The grade is a weighted mean and quiet passages are information only (test above): no text may say that the
     worst single grade decides or that pauses cost a step without a condition."""
