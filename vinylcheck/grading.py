@@ -29,6 +29,11 @@ they are at least `secondary_gap` steps worse. Lead-in and run-out groove never 
 an informational single grade only: its limits are not calibrated, and on some turntables the playback chain, not
 the record, determines the value.
 
+The limits for clicks in quiet passages exist twice, for 7-inch records and for all others (`for_size`): a single has
+only seconds of quiet groove, so a few clicks there already make a high count per minute. They are generous (NM up to
+50/min), because occasional clicks between the tracks are normal even on a new record, and can be changed in the web
+interface (Station.set_quiet_limits).
+
 Limits
 ------
 Clicks in the music: NM up to 8/min, VG+ 15, VG 30, G+ 50, G 100. Pops in the music: NM up to 2/min, VG+ 5,
@@ -55,7 +60,7 @@ stored events, without processing the audio again.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import i18n
 
@@ -63,10 +68,15 @@ GRADES = ["NM", "VG+", "VG", "G+", "G", "F"]
 # Grading scheme: 1 = worst single grade of all metrics, 2 = grade from the music (pauses cost at most one step),
 # 3 = pauses information only and pops counted in the music only, 4 = weighted 90 % clicks / 10 % pops in the
 # music, 5 = dust accepted: milder limits, 6 = audible clicks (impulses within 20 ms count as one) and the repeat
-# rule for sequenced music (clicks that repeat with the music do not count; analysis.count_mask)
-VERSION = 6
+# rule for sequenced music (clicks that repeat with the music do not count; analysis.count_mask), 7 = milder limits for
+# clicks in quiet passages, separate for 7-inch records (the grade itself is computed as in 6)
+VERSION = 7
 # Score range per grade (top, bottom)
 BANDS = [(100, 90), (90, 75), (75, 55), (55, 35), (35, 15), (15, 0)]
+
+# Record sizes with limits of their own: 7-inch, and 12-inch for every other record (LP, maxi single, 10-inch)
+SIZES = ("7", "12")
+LIMIT_MAX = 10000.0        # largest upper limit accepted from the interface (events per minute)
 
 # Display name per metric (messages, rendered in the reader's language)
 METRIC_LABELS = {
@@ -84,7 +94,8 @@ class GradingConfig:
     # Anchors (confirmed clicks per minute in the music, one turntable): clean records 1.4–9 · a record judged VG
     # by ear 14–16 · two copies of a worn record 16–19 and 36–64 · a record judged problematic by ear 33–54
     clicks_music_per_min: tuple = (8, 15, 30, 50, 100)
-    clicks_quiet_per_min: tuple = (3, 10, 30, 80, 200)
+    clicks_quiet_per_min: tuple = (50, 100, 150, 250, 500)
+    clicks_quiet_per_min_7in: tuple = ()       # … on a 7-inch record (for_size); empty = the same limits
     ticks_quiet_per_min: tuple = (20, 60, 150, 400, 1000)
     pops_per_min: tuple = (2.0, 5.0, 10.0, 20.0, 40.0)
     noise_rel_db: tuple = (-55, -48, -42, -36, -30)
@@ -105,6 +116,44 @@ class GradingConfig:
     # From this many clipped samples in the groove there is no grade. A turntable with fixed gain clips a few
     # dozen samples on loud records (11–43 observed); that does not change the count.
     clip_samples_max: int = 500
+
+
+def for_size(cfg: GradingConfig, size: str | None) -> GradingConfig:
+    """The configuration with the limits for a record of this size ("7" or anything else, see SIZES)."""
+    if size == "7" and cfg.clicks_quiet_per_min_7in:
+        return replace(cfg, clicks_quiet_per_min=tuple(cfg.clicks_quiet_per_min_7in))
+    return cfg
+
+
+def quiet_limits(cfg: GradingConfig) -> dict[str, list]:
+    """The limits for clicks in quiet passages per record size, as the interface shows and edits them."""
+    return {s: list(for_size(cfg, s).clicks_quiet_per_min) for s in SIZES}
+
+
+def with_quiet_limits(cfg: GradingConfig, limits: dict) -> GradingConfig:
+    """The configuration with other limits for clicks in quiet passages, {"12": [NM, VG+, VG, G+, G], "7": [...]}.
+
+    Each list needs five numbers from 0 to LIMIT_MAX, each larger than the one before (the score is interpolated
+    between them). Raises ValueError whose only argument is {size: i18n message}."""
+    out, errors = {}, {}
+    for s in SIZES:
+        raw = limits.get(s) if isinstance(limits, dict) else None
+        try:
+            if not isinstance(raw, (list, tuple)) or len(raw) != len(GRADES) - 1 or any(isinstance(v, bool) for v in raw):
+                raise ValueError
+            v = [float(x) for x in raw]
+        except (TypeError, ValueError):
+            errors[s] = i18n.msg("grading.limits_five")
+            continue
+        if not all(0 <= x <= LIMIT_MAX for x in v):                    # also refuses NaN
+            errors[s] = i18n.msg("grading.limits_range", max=int(LIMIT_MAX))
+        elif any(b <= a for a, b in zip(v, v[1:])):
+            errors[s] = i18n.msg("grading.limits_ascending")
+        else:
+            out[s] = tuple(int(x) if x.is_integer() else x for x in v)
+    if errors:
+        raise ValueError(errors)
+    return replace(cfg, clicks_quiet_per_min=out["12"], clicks_quiet_per_min_7in=out["7"])
 
 
 def record_grade(side_grades) -> str | None:
@@ -183,6 +232,7 @@ def grade(metrics: dict, cfg: GradingConfig = GradingConfig(), floor: dict | Non
         per[name] = {"label": _label(parts), "value": round(float(v), 2), "grade": g, "score": s, "raw": raw,
                      "floor": fv}
     for name, p in per.items():
+        p["limits"] = list(getattr(cfg, name))            # what this value was graded with (they depend on the size)
         p["in_grade"] = name in cfg.graded
         p["secondary"] = name in cfg.secondary and name not in cfg.graded
         if p["secondary"]:

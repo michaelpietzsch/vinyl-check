@@ -5,6 +5,34 @@ All notable changes to vinyl-check are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] – 2026-12-28
+
+### Added
+
+- **Limits for clicks in quiet passages, separately for 7-inch and 12-inch records.** *Settings → Grading* shows and
+  changes the five upper limits (NM to G) for each size. Saving grades every stored analysis again at once, without
+  its audio. In the configuration file: `[grading] clicks_quiet_per_min` and `clicks_quiet_per_min_7in`; in the API:
+  `GET`, `PUT` and `DELETE /api/grading/quiet-limits`.
+- **Record size.** Each record is a 7-inch or a 12-inch (which stands for everything larger). The size comes from the
+  Discogs format and can be chosen on the record page.
+
+### Changed
+
+- **Milder default limits for clicks in quiet passages:** 50, 100, 150, 250 and 500 per minute (NM to G) instead of
+  3, 10, 30, 80 and 200. Occasional clicks between the tracks are normal even on a new record. This figure is
+  information only: the grade of a side still comes from the music and stays the same, unless the configuration
+  counts quiet passages (`[grading] secondary` or `graded`). Stored analyses are graded again at the first start.
+
+### Fixed
+
+- **The explanation next to a grade was wrong.** It said that the overall grade is the worst single grade, and that
+  pauses cost up to one step. By default neither is true: the grade is the weighted mean of clicks and pops in the
+  music, and quiet passages, crackle and noise never lower it. The pop-ups now say what the configuration in use
+  really does; the column explanations and the note in the PDF report are corrected as well.
+- **A changed clipping limit survives a recount.** *No grade from … samples* (Settings → Clipping) was used for a new
+  analysis, but a verdict on a click, a what-if calculation, the grade against a master or the grading at a start
+  used the default of 500.
+
 ## [1.6.1] – 2026-11-09
 
 ### Added

@@ -140,12 +140,12 @@ async function gradePopup(el) {
   }
   const lim = state.status?.grading_limits || {};
   const rows = Object.entries(g.per_metric || {}).map(([k, p]) => {
-    const l = lim[k];
+    const l = p.limits || lim[k];                 // the limits it was graded with (they depend on the record size)
     const edges = l ? limitsText(l) : "";
     const net = p.raw != null ? `<br><small class="hint">${T("grade.raw_minus_floor", { raw: num(p.raw, 1), floor: num(p.floor, 1) })}</small>` : "";
     return `<tr><td>${esc(p.label)}</td><td class="num">${p.value == null ? "–" : num(p.value, 1) + (METRIC_UNIT[k] || "")}${net}</td><td>${gradeChip(p.grade)}</td><td class="num">${p.score == null ? "–" : num(p.score, 0)}</td><td class="hint">${edges}</td></tr>`;
   }).join("");
-  pop.innerHTML = `<div class="pop-head">${gradeChip(g.grade)} <b>${g.score == null ? "–" : num(g.score, 0)} / 100</b> <span class="hint">${T("grade.overall_is_worst")}</span></div>
+  pop.innerHTML = `<div class="pop-head">${gradeChip(g.grade)} <b>${g.score == null ? "–" : num(g.score, 0)} / 100</b> <span class="hint">${T("grade.overall_note")}</span></div>
     <table><tr><th>${T("grade.col_criterion")}</th><th class="num">${T("grade.col_value")}</th><th>${T("grade.col_grade")}</th><th class="num">${T("grade.col_points")}</th><th>${T("grade.col_limits")}</th></tr>${rows}</table>
     <div class="hint">${T("grade.popup_hint", { scale: GRADE_SCALE })} ${g.explanation ? esc(g.explanation) : ""}</div>`;
   placePop(el);
@@ -177,15 +177,17 @@ function scalePopup(el) {
   const cur = el.dataset.gradeCur || "", kind = el.dataset.gradeScale;
   const scaleRows = grades.map((x, i) => `<tr class="${x === cur ? "cur" : ""}"><td>${gradeChip(x)}</td><td class="num">${bands[i][0]}–${bands[i][1]}</td><td>${esc(GRADE_MEANING[x] || "")}</td></tr>`).join("");
   const role = (k) => (g.graded || []).includes(k) ? "graded" : (g.secondary || []).includes(k) ? "secondary" : "info";
+  const ql = g.quiet_limits || {}, differs7 = ql["7"] && String(ql["7"]) !== String(ql["12"]);
   const critRows = Object.keys(lim).map((k) => { const l = lim[k];
-    return `<tr><td>${esc((g.labels || {})[k] || k)}</td><td class="hint">${esc(ROLE_TEXT[role(k)])}</td><td class="hint">${limitsText(l)}${METRIC_UNIT[k] || ""}</td></tr>`; }).join("");
+    return `<tr><td>${esc((g.labels || {})[k] || k)}</td><td class="hint">${esc(ROLE_TEXT[role(k)])}</td><td class="hint">${limitsText(l)}${METRIC_UNIT[k] || ""}${k === "clicks_quiet_per_min" && differs7 ? `<br>${T("grade.limits_7in", { limits: limitsText(ql["7"]) })}` : ""}</td></tr>`; }).join("");
   const head = kind === "coll" ? T("grade.scale_head_collection")
                                : el.dataset.gradeSides ? T("grade.scale_head_measured_sides", { sides: esc(el.dataset.gradeSides) }) : T("grade.scale_head_measured");
   const calib = g.calibrated ?? st.grading_calibrated;
   pop.innerHTML = `<div class="pop-head">${cur && cur !== "–" ? gradeChip(cur) : ""} <b>${T("grade.scale_title")}</b> <span class="hint">${head}</span></div>
     <table class="scale"><tr><th>${T("grade.col_grade")}</th><th class="num">${T("grade.col_points")}</th><th>${T("grade.col_meaning")}</th></tr>${scaleRows}</table>
     <table><tr><th>${T("grade.col_metric")}</th><th>${T("grade.col_role")}</th><th>${calib ? T("grade.col_upper_limits") : T("grade.col_upper_limits_uncalibrated")}</th></tr>${critRows}</table>
-    <div class="hint">${T("grade.scale_hint", { gap: g.secondary_gap ?? 2, version: String(g.version ?? "–") })}</div>`;
+    <div class="hint">${T("grade.scale_hint", { side: T(g.weighted === false ? "grade.side_worst" : "grade.side_weighted"),
+      pauses: (g.secondary || []).length ? T("grade.pauses_secondary", { gap: g.secondary_gap ?? 2 }) : T("grade.pauses_info"), version: String(g.version ?? "–") })}</div>`;
   placePop(el);
 }
 // ─── Errors: what happened and what to do, on hover (or tap) over any error message ──────────
@@ -722,6 +724,13 @@ function recTableHtml(r) {
 }
 function renderRecTable() { const w = $("#rec-table"); if (w && state.record) w.innerHTML = recTableHtml(state.record); }
 
+// Record size (limits for clicks in quiet passages): chosen for the record, or automatic from its Discogs format
+function sizeOptions(r) {
+  const own = ["7", "12"].includes(r.size) ? r.size : "auto", eff = r.size_effective || {};
+  const auto = eff.source === "discogs" ? T(eff.size === "7" ? "records.size_auto_7" : "records.size_auto_12") : T("records.size_auto");
+  return [["auto", auto], ["7", T("records.size_7")], ["12", T("records.size_12")]]
+    .map(([v, l]) => `<option value="${v}" ${v === own ? "selected" : ""}>${esc(l)}</option>`).join("");
+}
 // Comparison statuses that are not "done"
 const CMP_STATUS = { queued: T("common.status_queued"), running: T("records.cmp_running"), error: T("common.status_error") };
 function renderRecord() {
@@ -737,6 +746,7 @@ function renderRecord() {
         <div class="condition" id="rec-condition">${conditionBlock(r, null)}</div>
         <div class="hint" style="margin-top:.4rem"><label>${T("records.repeat_rule")} <span style="white-space:nowrap"><select class="inline" data-rule-record="${r.id}">${[["auto", T("recording.rule_auto", { pct: 20 })], ["on", T("recording.rule_on")], ["off", T("recording.rule_off")]].map(([v, l]) => `<option value="${v}" ${(r.repeat_rule_effective?.mode || r.repeat_rule || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select> ${info("repeat_rule")}</span></label>${ruleSourceText(r.repeat_rule_effective)}</div>
         <div class="hint" style="margin-top:.3rem"><label><input type="checkbox" data-mono-record="${r.id}" ${r.mono ? "checked" : ""}> ${T("records.mono")} ${info("mono")}</label></div>
+        <div class="hint" style="margin-top:.3rem"><label>${T("records.size")} <span style="white-space:nowrap"><select class="inline" data-size-record="${r.id}">${sizeOptions(r)}</select> ${info("record_size")}</span></label></div>
         ${Object.keys(r.side_lengths || {}).length ? `<div class="hint" style="margin-top:.4rem">${T("records.side_lengths", { list: Object.entries(r.side_lengths).sort().map(([k, v]) => `${esc(k)} ${fmtTime(v.s)} (${esc(v.source_label || v.source)})`).join(" · ") })}</div>` : ""}
         ${Object.keys(r.tracks || {}).length ? `<div class="hint">${T("records.tracks", { list: Object.entries(r.tracks).sort().map(([s, l]) => `<b>${esc(s)}</b> ${l.map((t) => `${esc(t.title)}${t.dur_s ? " " + fmtTime(t.dur_s) : ""}`).join(", ")}`).join(" · ") })}</div>` : ""}</div>
       <button class="link" id="del-record">${T("records.delete_record")}</button>
@@ -2094,6 +2104,32 @@ function renderLearn(d) {
     <div class="row"><button type="button" class="secondary" id="btn-learn">${ico("calibrate", 16)} ${T("settings.learn_now")}</button></div>`;
   $("#btn-learn").onclick = guard(async () => { const r = await api("/api/learn", { method: "POST" }); toast(T("settings.learn_done", { model: r.model_id, n: r.applied })); renderLearn({ ...(await api("/api/learn")) }); });
 }
+// Upper limits for clicks in quiet passages, one row per record size; saving grades every stored analysis again
+function renderQuietLimits(d) {
+  const box = $("#grading-box"); if (!box) return;
+  const sizes = ["12", "7"], g = state.status?.grading || {};
+  const counts = [...(g.graded || []), ...(g.secondary || [])].includes("clicks_quiet_per_min");
+  const row = (s) => `<tr><th scope="row">${T(`settings.grading_size_${s}`)}</th>${d.grades.map((x, i) => `<td><input type="number" id="ql-${s}-${i}" value="${d.values[s][i]}" min="0" max="${d.max}" step="any" required aria-label="${esc(T("settings.grading_input", { size: T(`settings.grading_size_${s}`), grade: x }))}"></td>`).join("")}<td class="hint">${T("settings.grading_above")}</td></tr>
+    <tr class="def"><td></td><td colspan="${d.grades.length + 1}" class="hint">${T("settings.grading_default", { limits: esc(d.defaults[s].map((v) => num(v, Number.isInteger(v) ? 0 : 1)).join(" · ")) })}<div class="err" id="ql-${s}-err" role="alert"></div></td></tr>`;
+  box.innerHTML = `<p class="hint">${T(counts ? "settings.grading_hint_counts" : "settings.grading_hint")}</p>
+    <form id="ql-form" novalidate><div class="scroll"><table class="targets"><tr><th>${T("settings.grading_col_size")}</th>${d.grades.map((x) => `<th>${esc(x)} ≤</th>`).join("")}<th></th></tr>${sizes.map(row).join("")}</table></div>
+      <div class="row"><button type="submit">${ico("ok", 18)} ${T("settings.grading_save")}</button><button type="button" class="secondary" id="ql-reset">${T("settings.grading_reset")}</button></div></form>`;
+  const done = async (r) => { gradeCache.clear?.(); renderStatus(await api("/api/status")); toast(r.regraded ? T("settings.grading_saved", { n: r.regraded }) : T("settings.grading_same")); renderQuietLimits(r); };
+  $("#ql-form").onsubmit = guard(async (e) => {
+    e.preventDefault();
+    sizes.forEach((s) => { $(`#ql-${s}-err`).textContent = ""; });
+    const val = (s) => d.grades.map((_, i) => { const v = $(`#ql-${s}-${i}`).value; return v === "" ? null : +v; });   // empty: refused, not 0
+    try {
+      await done(await api("/api/grading/quiet-limits", { method: "PUT", body: Object.fromEntries(sizes.map((s) => [s, val(s)])) }));
+    } catch (err) {
+      let fields = {}; try { fields = JSON.parse(err.message).fields || {}; } catch (_) {}
+      if (!Object.keys(fields).length) throw err;
+      for (const [s, m] of Object.entries(fields)) { const el = $(`#ql-${s}-err`); if (el) el.textContent = `${m}.`; }
+      toast(T("settings.fix_fields"), 5000);
+    }
+  });
+  $("#ql-reset").onclick = guard(async () => done(await api("/api/grading/quiet-limits", { method: "DELETE" })));
+}
 async function loadSystem() {
   const { values, defaults, spec, info } = await api("/api/settings");
   const onOff = (v) => (v ? T("settings.on") : T("settings.off"));
@@ -2136,6 +2172,8 @@ async function loadSystem() {
         <div class="help">${T("settings.theme_help")}</div></div>
       <div class="row"><button type="submit">${ico("ok", 18)} ${T("settings.save")}</button></div>
     </form>
+    <h3 id="settings-grading">${ico("level", 18)} ${T("settings.grading")}</h3>
+    <div id="grading-box"><p class="empty">${T("settings.loading")}</p></div>
     <h3 id="settings-storage">${ico("storage", 18)} ${T("storage.title")}</h3>
     <div id="storage-settings" class="storage"><p class="empty">${T("settings.loading")}</p></div>
     <h3>${ico("cover", 18)} Discogs</h3>
@@ -2155,6 +2193,7 @@ async function loadSystem() {
     </tbody></table>
     <p class="hint">${T("about.summary")} <a href="/licenses" target="_blank" rel="noopener">${T("about.licenses")}</a></p>`;
   api("/api/targets").then((t) => renderTargets(t, t.active)).catch((e) => toast(e.message));
+  api("/api/grading/quiet-limits").then(renderQuietLimits).catch((e) => toast(e.message));
   loadStorage().catch((e) => toast(e.message));
   updatesUi.key = null; renderUpdates(state.status?.update);
   if ($("#learn-box")) api("/api/learn").then(renderLearn).catch((e) => { $("#learn-box").innerHTML = `<p class="hint">${esc(e.message)}</p>`; });
@@ -4229,6 +4268,12 @@ document.addEventListener("change", (e) => {
     gradeCache.clear?.();
     toast(T("recording.rule_saved"));
     if (t.dataset.ruleRec) await showRecording(+t.dataset.ruleRec);
+    refreshRecord();
+  })();
+  if (t.dataset?.sizeRecord) guard(async () => {                   // record size: other limits, every side graded again
+    await api(`/api/records/${t.dataset.sizeRecord}`, { method: "PATCH", body: { size: t.value } });
+    gradeCache.clear?.();
+    toast(T("records.size_saved"));
     refreshRecord();
   })();
   if (t.dataset?.recSens) guard(async () => {

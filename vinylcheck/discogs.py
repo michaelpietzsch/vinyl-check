@@ -128,6 +128,21 @@ def genre_rule(genres: list[str] | None, styles: list[str] | None) -> str | None
     return None
 
 
+def format_text(formats: list[dict] | None) -> str:
+    """The formats of a release as one line: 'Vinyl (7", 45 RPM, Single)'."""
+    return ", ".join(f"{f.get('name', '')} ({', '.join(f.get('descriptions') or [])})" if f.get("descriptions")
+                     else f.get("name", "") for f in formats or [])
+
+
+def format_size(text: str | None) -> str | None:
+    """The record size a format line (format_text) names: "7", "12" (12-inch, LP, 10-inch: everything larger than a
+    7-inch), or None when it names none. A release with both (an album with a bonus single) counts as the larger."""
+    words = {w.strip().lower() for w in re.split(r"[(),]", text or "")}
+    if words & {'12"', "lp", '10"'}:
+        return "12"
+    return "7" if '7"' in words else None
+
+
 def _norm(s: str) -> str:
     """Search normalization: ASCII, lower case, words separated by single spaces
     ("Café Señor-Tango" → "cafe senor tango")."""
@@ -290,12 +305,11 @@ class Discogs:
         bi = item.get("basic_information") or {}
         fields = {n.get("field_id"): n.get("value") for n in (item.get("notes") or [])}
         labels = bi.get("labels") or []
-        fmt = bi.get("formats") or []
         return {"release_id": bi.get("id") or item.get("id"), "instance_id": item.get("instance_id"),
                 "folder_id": item.get("folder_id"), "artist": ", ".join(a.get("name", "") for a in (bi.get("artists") or [])).strip(),
                 "title": bi.get("title", ""), "year": bi.get("year") or None,
                 "label": ", ".join(dict.fromkeys(x.get("name", "") for x in labels)), "catno": ", ".join(dict.fromkeys(x.get("catno", "") for x in labels)),
-                "format": ", ".join(f"{f.get('name', '')} ({', '.join(f.get('descriptions') or [])})" if f.get("descriptions") else f.get("name", "") for f in fmt),
+                "format": format_text(bi.get("formats")),
                 "media": fields.get(FIELD_MEDIA) or None, "sleeve": fields.get(FIELD_SLEEVE) or None, "notes": fields.get(FIELD_NOTES) or "",
                 "date_added": item.get("date_added"), "thumb": bi.get("thumb") or "", "cover": bi.get("cover_image") or "",
                 "genres": list(bi.get("genres") or []), "styles": list(bi.get("styles") or [])}
@@ -418,6 +432,14 @@ class Discogs:
             return {"genres": e["genres"], "styles": e.get("styles") or []}
         rel = self._public_or_auth(f"{API}/releases/{int(release_id)}")
         return {"genres": list(rel.get("genres") or []), "styles": list(rel.get("styles") or [])}
+
+    def release_format(self, release_id: int, fresh: bool = False) -> str:
+        """The format line of a release (format_text), from the cached collection or the release itself, as for
+        release_genres."""
+        e = None if fresh else self.entry(release_id)
+        if e and "format" in e:
+            return e["format"] or ""
+        return format_text(self._public_or_auth(f"{API}/releases/{int(release_id)}").get("formats"))
 
     def release_tracks(self, release_id: int) -> dict[str, list[dict]]:
         """Tracks per side of a release; missing durations come from the master release where possible

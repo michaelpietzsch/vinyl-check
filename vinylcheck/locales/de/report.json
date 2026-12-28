@@ -190,5 +190,5 @@
   "meaning_g_plus": "deutlich beeinträchtigt, brauchbar",
   "meaning_g": "stark abgenutzt, spielt noch durch",
   "meaning_f": "springt oder hängt",
-  "scale_note": "Die Note ist ein Vorschlag aus den Messwerten, die Grenzen sind Startwerte und noch nicht an vielen Platten nach Gehör geeicht. Maßgeblich sind Clicks und Pops in der Musik; Pausen ziehen höchstens eine Stufe ab; F nur bei Rücksprung."
+  "scale_note": "Die Note ist ein Vorschlag aus den Messwerten, die Grenzen sind Startwerte und noch nicht an vielen Platten nach Gehör geeicht. Maßgeblich sind Clicks und Pops in der Musik; Pausen stehen nur zur Information dabei (zählt die Konfiguration sie mit, kosten sie höchstens eine Stufe); F nur bei Rücksprung."
 }

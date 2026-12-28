@@ -274,8 +274,8 @@ table.kv td:first-child { width: 28px; }
 .sfield .in span { color: var(--muted); font-size: .85rem; }
 .sfield .help { color: var(--muted); font-size: .85rem; line-height: 1.35; }
 .sfield .def { display: block; font-size: .8rem; }
-.sfield .err { color: var(--bad); font-size: .85rem; }
-.sfield .err:empty { display: none; }
+.sfield .err, #ql-form .err { color: var(--bad); font-size: .85rem; }
+.sfield .err:empty, #ql-form .err:empty { display: none; }
 label.check { display: flex; gap: .5rem; align-items: center; font-size: .95rem; color: var(--ink); }
 label.check input { width: auto; min-height: 0; }
 

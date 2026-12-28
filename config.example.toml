@@ -82,7 +82,8 @@ discogs_sync_minutes = 15               # sync the collection this often; a sear
 # weights = [["clicks_music_per_min", 0.9], ["pops_per_min", 0.1]]   # [] = worst single grade
 # secondary = []                         # e.g. ["clicks_quiet_per_min"]: pauses may cost at most one step
 # clicks_music_per_min = [8, 15, 30, 50, 100]
-# clicks_quiet_per_min = [3, 10, 30, 80, 200]
+# clicks_quiet_per_min = [50, 100, 150, 250, 500]        # limits set under Settings → Grading win over these two
+# clicks_quiet_per_min_7in = []          # … on a 7-inch record; empty = the same limits
 # ticks_quiet_per_min = [20, 60, 150, 400, 1000]
 # pops_per_min = [2.0, 5.0, 10.0, 20.0, 40.0]
 # noise_rel_db = [-55, -48, -42, -36, -30]

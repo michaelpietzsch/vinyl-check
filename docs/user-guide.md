@@ -82,6 +82,8 @@ list of comparisons.
   mono cartridge hears: vertical noise and damage do not count, and the grade describes mono playback. Records
   taken over from a Discogs release whose format says *Mono* start with it on. Switching analyses every side
   whose audio is still there again. The ⓘ next to it explains why.
+- **Record size.** 7-inch or 12-inch, by default taken from the Discogs format. It selects the limits for clicks in
+  quiet passages (see [Settings](#settings)); the grade itself comes from the music and does not depend on it.
 - **Side lengths and tracks.** Side lengths come from earlier recordings of the same side, otherwise from the
   Discogs tracklist. They drive the *side probably finished* notice during recording and the per-track table in
   the report. Records without Discogs data can get a tracklist through the API (`PATCH /api/records/{id}` with
@@ -167,6 +169,10 @@ visual inspection.
   steps round towards the worse grade, and if one side skips, the record is F.
 - **Stickers.** Next to each measured grade, vinyl-check shows which of six smiley stickers (*Excellent* to
   *Very Bad*) matches it, for marking the sleeve.
+
+**Clicks in quiet passages** have limits of their own for 7-inch and 12-inch records. Change them under *Settings →
+Grading*; every stored analysis is graded again at once, without its audio. Pointing at a grade shows the limits each
+figure was graded with and which figures are *info only*.
 
 The default limits are starting values. How the grade is computed and how to adjust it is described in
 [measurement](measurement.md#grading).
@@ -358,6 +364,7 @@ In short:
 | *Engineer* | engineer mode (master comparison, test pressing approval) |
 | *Learning* | learn from master comparisons and judgements (default on), compute the grade from the estimate (default off), the state of the model per kind with its cross-validation, *Relearn now* |
 | *Display* | colour scheme (light, dark or system) and interface language; both are stored in this browser |
+| *Grading* | upper limits for clicks per minute in quiet passages, separately for 7-inch and 12-inch records (default NM 50, VG+ 100, VG 150, G+ 250, G 500). *Save limits*, *Back to the defaults*. |
 | *Storage* | the user-data folder (recordings, masters) and the application folder (database); move the user-data folder to another folder or drive, gather files left outside it, relink, rename recordings to the readable scheme |
 | *Updates* | look for new versions once a day (default on; only the version number is sent to GitHub), when it last looked, *Look now* |
 | *Discogs connection* | personal access token and user name (save, test, remove), connect or disconnect a Discogs app, sync the collection now |

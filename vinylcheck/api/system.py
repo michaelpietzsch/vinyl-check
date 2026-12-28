@@ -94,6 +94,7 @@ def install(app: FastAPI, station: Station) -> None:
                 "grading": {"version": grading.VERSION, "calibrated": cfg.grading.calibrated, "grades": grading.GRADES,
                             "bands": [list(b) for b in grading.BANDS], "graded": list(cfg.grading.graded),
                             "secondary": list(cfg.grading.secondary), "secondary_gap": cfg.grading.secondary_gap,
+                            "weighted": bool(cfg.grading.weights), "quiet_limits": grading.quiet_limits(cfg.grading),
                             "labels": {k: grading.METRIC_LABELS[k] for k in cfg.grading.metrics}},
                 "level_target": {"ref_dbfs": cfg.alignment.target_ref_dbfs, "tol_db": cfg.alignment.target_ref_tol_db,
                                  "headroom_db": cfg.alignment.headroom_db, "last": last_reference()}}
@@ -252,6 +253,30 @@ def install(app: FastAPI, station: Station) -> None:
     def audit_export():
         rows = db.labeled_events()
         return {"model": second_opinion.info(), "count": len(rows), "events": rows}
+
+    def _quiet_limits() -> dict:
+        return {"values": grading.quiet_limits(cfg.grading), "defaults": grading.quiet_limits(station.grading_defaults),
+                "grades": grading.GRADES[:-1], "max": grading.LIMIT_MAX}
+
+    @app.get("/api/grading/quiet-limits")
+    def quiet_limits():
+        """Upper limits for clicks per minute in quiet passages, per record size ("7", and "12" for all others)."""
+        return _quiet_limits()
+
+    @app.put("/api/grading/quiet-limits")
+    def put_quiet_limits(body: dict):
+        """Set them ({"12": [NM, VG+, VG, G+, G], "7": [...]}) and grade every stored analysis again."""
+        try:
+            n = station.set_quiet_limits(body)
+        except ValueError as e:
+            raise HTTPException(422, {"fields": e.args[0]}) from None
+        return {**_quiet_limits(), "regraded": n}
+
+    @app.delete("/api/grading/quiet-limits")
+    def reset_quiet_limits():
+        """Back to the limits of the configuration."""
+        n = station.set_quiet_limits(None)
+        return {**_quiet_limits(), "regraded": n}
 
     @app.post("/api/analyses/regrade")
     def analyses_regrade():

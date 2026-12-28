@@ -68,7 +68,7 @@ def install(app: FastAPI, station: Station) -> None:
         am = (((db.recording(rec_id) or {}).get("analysis") or {}).get("metrics") or {})
         return grading.grade({"clicks_music_per_min": k.get("vinyl_music_per_min"), "pops_per_min": k.get("vinyl_pops_music_per_min"),
                               "noise_rel_db": am.get("noise_rel_db"), "clip_in_groove": am.get("clip_in_groove"),
-                              "skips_back": am.get("skips_back")}, cfg.grading)
+                              "skips_back": am.get("skips_back")}, station.gcfg_for(rec_id))
     MASTER_MAX_BYTES = 3 * 1024 ** 3
     MASTER_FORMATS = {"WAV": "wav", "WAVEX": "wav", "FLAC": "flac", "AIFF": "aiff", "W64": "w64"}
 

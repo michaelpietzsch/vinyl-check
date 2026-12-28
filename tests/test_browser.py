@@ -138,6 +138,7 @@ def page(browser, station):
         problems.append(f"browser dialog: {d.message}")
         d.dismiss()
     page.on("dialog", on_dialog)
+    page.problems = problems                                       # a test that provokes an error takes it off
     page.goto(station.base + "/")
     page.wait_for_selector("#pills .pill")                         # the first status has arrived and is rendered
     yield page
@@ -280,6 +281,58 @@ def test_text_from_users_and_discogs_stays_text(page, station):
     for mode in ("station", "jobs", "system"):                      # latest recordings, finished jobs, the rest
         page.click(f'#tabs button[data-mode="{mode}"]')
         nothing_ran(f"the {mode} page")
+
+
+def test_the_limits_for_quiet_passages_and_the_size_of_a_record(page, station):
+    """Set in the settings, one row per size; the record says which row applies, and the pop-up of its grade shows it."""
+    quiet = "clicks_quiet_per_min"
+
+    def stored():
+        return station.api("GET", f"/api/recordings/{station.side_a}")["analysis"]["grading"]["per_metric"][quiet]
+
+    default = [50, 100, 150, 250, 500]
+    assert stored()["limits"] == default
+    try:
+        page.click('#tabs button[data-mode="system"]')
+        page.locator("#settings-grading").scroll_into_view_if_needed()
+        for s in ("12", "7"):
+            assert [page.input_value(f"#ql-{s}-{i}") for i in range(5)] == [str(v) for v in default]
+        # refused with the reason at the row, also an empty field; nothing is stored
+        page.fill("#ql-7-0", "120")
+        page.fill("#ql-12-4", "")
+        page.click('#ql-form button[type="submit"]')
+        expect(page.locator("#ql-7-err")).to_contain_text("larger than the one before")
+        expect(page.locator("#ql-12-err")).to_contain_text("five numbers")
+        assert len(page.problems) == 1 and "422" in page.problems.pop()
+        assert stored()["limits"] == default
+        page.fill("#ql-7-0", "60")
+        page.fill("#ql-12-4", "600")
+        page.click('#ql-form button[type="submit"]')
+        expect(page.locator("#toast")).to_contain_text("graded again")
+        expect(page.locator("#ql-7-err")).to_have_text("")
+        assert stored()["limits"] == [50, 100, 150, 250, 600]
+        # the size of the record
+        open_record(page, station.album)
+        size = page.locator(f'[data-size-record="{station.album}"]')
+        expect(size).to_have_value("auto")
+        size.select_option("7")
+        expect(page.locator("#toast")).to_contain_text("Record size saved")
+        assert stored()["limits"] == [60, 100, 150, 250, 500]
+        page.locator(f'[data-grade-rec="{station.side_a}"]').first.hover()
+        pop = page.locator("#pop")
+        expect(pop).to_contain_text("NM ≤ 60")
+        expect(pop).not_to_contain_text("worst single grade")
+        page.mouse.move(0, 0)
+        page.locator("[data-grade-scale]").first.hover()
+        expect(pop).to_contain_text("7-inch")
+        # back to the defaults
+        page.click('#tabs button[data-mode="system"]')
+        page.click("#ql-reset")
+        expect(page.locator("#ql-7-0")).to_have_value("50")
+        assert stored()["limits"] == default
+    finally:
+        station.api("DELETE", "/api/grading/quiet-limits")
+        station.api("PATCH", f"/api/records/{station.album}", {"size": "auto"})
 
 
 def test_the_welcome_is_offered_and_can_wait(page, station):

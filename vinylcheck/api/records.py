@@ -93,6 +93,8 @@ def install(app: FastAPI, station: Station) -> None:
             body["mono"] = True if "mono" in str(e.get("format") or "").lower() else None
         if "genres" in e:                             # the default of the repeat rule (sequenced music)
             body["genres"] = json.dumps({"genres": e["genres"], "styles": e.get("styles") or []})
+        if "format" in e:                             # gives the record's size, and with it the limits
+            body["discogs_format"] = e["format"] or ""
         return {"id": db.add_record(**body)}
 
     @app.get("/api/records/{rid}")
@@ -101,7 +103,9 @@ def install(app: FastAPI, station: Station) -> None:
         if not r:
             raise HTTPException(404, i18n.msg("api.record_not_found"))
         station.ensure_genres(r)                                     # before the grades: they may be counted again
+        station.ensure_format(r)
         r["repeat_rule_effective"] = analysis.record_repeat_rule(r, cfg.analysis.repeat_rule)
+        r["size_effective"] = analysis.record_size(r)
         r["recordings"] = db.recordings(rid)
         r["copies"] = db.copy_grades(rid).get(rid, [])              # record grade per copy (average of its sides)
         r["pressing"] = pressing_grade(r["copies"])
@@ -218,9 +222,10 @@ def install(app: FastAPI, station: Station) -> None:
     @app.post("/api/records/{rid}/discogs-refresh")
     def refresh_from_discogs(rid: int):
         """Take the release data again from Discogs: tracks and side lengths (replacing a hand-entered track list),
-        genres and styles, the cover. vinyl-check takes them once and keeps them; an entry corrected on Discogs
-        (durations added, tracks fixed, another image) arrives this way. Sides whose tracks changed are analysed
-        again (the track bounds are part of the analysis), a changed default of the repeat rule recounts them."""
+        genres and styles, the format, the cover. vinyl-check takes them once and keeps them; an entry corrected on
+        Discogs (durations added, tracks fixed, another image) arrives this way. Sides whose tracks changed are
+        analysed again (the track bounds are part of the analysis), a changed default of the repeat rule or another
+        size recounts them."""
         r = db.record(rid)
         if not r:
             raise HTTPException(404, i18n.msg("api.record_not_found"))
@@ -230,15 +235,16 @@ def install(app: FastAPI, station: Station) -> None:
         try:
             tracks = dc.release_tracks(int(rel))
             g = dc.release_genres(int(rel), fresh=True)
+            fmt = dc.release_format(int(rel), fresh=True)
         except discogs.DiscogsError as e:
             raise HTTPException(502, i18n.error_message(e)) from e
         try:
             old_tracks = json.loads(r.get("tracks") or "{}")
         except ValueError:
             old_tracks = {}
-        rule_before = analysis.record_repeat_rule(r, cfg.analysis.repeat_rule)["mode"]
+        rule_before, limits_before = analysis.record_repeat_rule(r, cfg.analysis.repeat_rule)["mode"], station.gcfg_for_record(r)
         db.update_record(rid, tracks=json.dumps(tracks), sides=json.dumps(station.side_lengths(tracks)),
-                         genres=json.dumps(g))
+                         genres=json.dumps(g), discogs_format=fmt)
         if covers.pop(str(rel), None) is not None:
             try:
                 covers_file.write_text(json.dumps(covers))
@@ -255,6 +261,7 @@ def install(app: FastAPI, station: Station) -> None:
                 changed["reanalyzing"] += 1
         if analysis.record_repeat_rule(r, cfg.analysis.repeat_rule)["mode"] != rule_before:
             changed["rule"] = True
+        if changed["rule"] or station.gcfg_for_record(r) != limits_before:
             for rec in db.recordings(rid):
                 station.recount(rec["id"])
         ref_cache["key"] = None
@@ -348,6 +355,8 @@ def install(app: FastAPI, station: Station) -> None:
             fields.update(tracks=json.dumps(tracks), sides=json.dumps(station.side_lengths(tracks)))
         if p.repeat_rule is not None and p.repeat_rule not in analysis.REPEAT_RULES:
             raise HTTPException(422, i18n.msg("api.repeat_rule_invalid", allowed=", ".join(analysis.REPEAT_RULES)))
+        if p.size is not None and p.size not in ("auto", *grading.SIZES):
+            raise HTTPException(422, i18n.msg("api.record_size_invalid", allowed=", ".join(("auto", *grading.SIZES))))
         before = db.record(rid) or {}
         if p.mono is not None:
             fields["mono"] = int(p.mono)
@@ -364,6 +373,10 @@ def install(app: FastAPI, station: Station) -> None:
                                             != analysis.record_repeat_rule(before, cfg.analysis.repeat_rule)["mode"]):
             # the rule changes what counts: every analysed side of the record is counted and graded again
             for rec in db.recordings(rid):
+                station.recount(rec["id"])
+            ref_cache["key"] = None
+        if p.size is not None and station.gcfg_for_record(db.record(rid)) != station.gcfg_for_record(before):
+            for rec in db.recordings(rid):             # other limits: graded again from what was counted
                 station.recount(rec["id"])
             ref_cache["key"] = None
         return get_record(rid)

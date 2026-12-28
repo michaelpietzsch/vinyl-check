@@ -92,6 +92,7 @@ class RecordPatch(BaseModel):
     tracks: dict[str, list[TrackIn]] | None = None    # hand-entered track list (record not on Discogs), {"A": [...]}
     repeat_rule: str | None = None                     # "auto" | "on" | "off": clicks that repeat with the music
     mono: bool | None = None                           # analyse the sides as L+R (mono record on a stereo cartridge)
+    size: str | None = None                            # "auto" (from the Discogs format) | "7" | "12"
 
 
 class StartIn(BaseModel):

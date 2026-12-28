@@ -359,7 +359,7 @@ class Worker:
                            clip_grace_s=float(self.cfg.clip_grace_s), clip_mention=int(self.cfg.clip_mention_samples),
                            mono=bool((record or {}).get("mono")),          # a mono record is analysed as L+R
                            repeat_rule=analysis.record_repeat_rule(record, self.cfg.analysis.repeat_rule)["mode"])
-            gcfg = replace(self.cfg.grading, clip_samples_max=int(self.cfg.clip_max_samples))
+            gcfg = analysis.record_grading(record, self.cfg.grading, self.cfg.clip_max_samples)
             res = self.run_heavy(heavy.analyze_job, rec["path"], acfg, gcfg, chain, trim["rpm"],
                                  trim["ref_dbfs"], trim["floor"], self.db.labels(rec_id), self.side_tracks(rec),
                                  self.db.skip_labels(rec_id), trim["fixed_gain"], self.db.so_cache(rec.get("sha256")))
@@ -415,7 +415,8 @@ class Worker:
             out["grading"] = grading.grade({"clicks_music_per_min": k.get("vinyl_music_per_min"),
                                             "pops_per_min": k.get("vinyl_pops_music_per_min"),
                                             "noise_rel_db": am.get("noise_rel_db"), "clip_in_groove": am.get("clip_in_groove"),
-                                            "skips_back": am.get("skips_back")}, self.cfg.grading)
+                                            "skips_back": am.get("skips_back")},
+                                           analysis.record_grading(None, self.cfg.grading, self.cfg.clip_max_samples))
         self.db.set_master_check(rec_id, status="done", result=_jsonable(out), version=__version__, error=None)
         log.info("Master comparison %s against master %s (side %s) in %.1f s: %s", rec_id, m["id"], m["side"],
                  time.time() - t0, "ok" if out.get("ok") else i18n.render(out.get("reason"), "en"))

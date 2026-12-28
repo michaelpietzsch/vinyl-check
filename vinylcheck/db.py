@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS records (
     genres TEXT,
     discogs_instances TEXT,
     mono INTEGER,
+    size TEXT,
+    discogs_format TEXT,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS setups (
@@ -379,6 +381,9 @@ class DB:
             self.conn.execute("ALTER TABLE records ADD COLUMN discogs_instances TEXT")
         if "mono" not in rec_cols:                                                     # 1.5.0: mono record (L+R)
             self.conn.execute("ALTER TABLE records ADD COLUMN mono INTEGER")
+        for col in ("size", "discogs_format"):          # 1.7.0: record size (chosen by hand, else from the format)
+            if col not in rec_cols:
+                self.conn.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT")
         if "profile_id" in rcols and "profile_id" in scols:
             return
         has_data = self.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0] > 0
@@ -574,12 +579,12 @@ class DB:
     # ─── Records ────────────────────────────────────────────────────────────
     def add_record(self, artist: str, title: str, discogs_release_id=None,
                    discogs_media_condition=None, notes: str = "", mono: bool | None = None,
-                   genres: str | None = None) -> int:
+                   genres: str | None = None, discogs_format: str | None = None) -> int:
         with self.lock:
             return self.x("INSERT INTO records (id, artist, title, discogs_release_id, discogs_media_condition,"
-                          " notes, mono, genres, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                          " notes, mono, genres, discogs_format, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
                           (self._next_id("records"), artist, title, discogs_release_id, discogs_media_condition, notes,
-                           None if mono is None else int(bool(mono)), genres, time.time()))
+                           None if mono is None else int(bool(mono)), genres, discogs_format, time.time()))
 
     def copy_grades(self, rid: int | None = None) -> dict[int, list[dict]]:
         """Record grade per record and copy: per side the most recent graded recording, combined into the side
@@ -628,7 +633,7 @@ class DB:
 
     def update_record(self, rid: int, **fields) -> None:
         allowed = {"artist", "title", "discogs_release_id", "discogs_media_condition", "notes", "sides", "tracks",
-                   "repeat_rule", "mono", "genres", "discogs_instances"}
+                   "repeat_rule", "mono", "genres", "discogs_instances", "size", "discogs_format"}
         sets = {k: v for k, v in fields.items() if k in allowed}
         if sets:
             self.x(f"UPDATE records SET {', '.join(f'{k} = ?' for k in sets)} WHERE id = ?",

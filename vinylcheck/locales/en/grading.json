@@ -26,5 +26,8 @@
   "repeat_rule_mode_off": "rule switched off for this record",
   "shocks": "{n} mechanical shocks (needle drop, dust cover, a hand on the plinth) are not counted as clicks.",
   "grouped": "{n} impulses within {ms} ms of a stronger one are counted with it as one audible click.",
-  "not_in_grade": "Not part of the grade: {metrics}."
+  "not_in_grade": "Not part of the grade: {metrics}.",
+  "limits_five": "five numbers expected (NM, VG+, VG, G+, G)",
+  "limits_range": "each limit must be between 0 and {max}",
+  "limits_ascending": "each limit must be larger than the one before"
 }

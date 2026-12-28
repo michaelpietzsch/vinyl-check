@@ -22,13 +22,13 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy import ndimage, signal
 
 from . import detect, i18n, learning, repeats, second_opinion, shock, skips, technical
-from .grading import GradingConfig, grade
+from .grading import SIZES, GradingConfig, for_size, grade
 from .measure import runs as _runs
 
 # review labels per event: real click / music (a false alarm, not counted) / unsure
@@ -173,6 +173,26 @@ def record_repeat_rule(record: dict | None, default: str = "auto") -> dict:
     if sug:
         return {"mode": sug, "source": "genre", **out}
     return {"mode": default if default in REPEAT_RULES else "auto", "source": "default", **out}
+
+
+def record_size(record: dict | None) -> dict:
+    """The size of a record ("7", or "12" for everything larger; grading.SIZES) and where it comes from: the choice made
+    for it ("record"), else its Discogs format ("discogs"), else unknown (None, "default": graded like a 12-inch).
+    The speed says nothing about it: maxi singles run at 45 rpm as well. `record` is a row of the records table."""
+    from . import discogs
+    r = record or {}
+    if r.get("size") in SIZES:
+        return {"size": r["size"], "source": "record"}
+    size = discogs.format_size(r.get("discogs_format"))
+    return {"size": size, "source": "discogs" if size else "default"}
+
+
+def record_grading(record: dict | None, gcfg: GradingConfig, clip_samples_max: int) -> GradingConfig:
+    """The grading configuration for the sides of a record: the limits for its size and the clipping limit from the
+    settings. A fresh analysis, a recount and the what-if calculation all grade with this one."""
+    return for_size(replace(gcfg, clip_samples_max=int(clip_samples_max)), record_size(record)["size"])
+
+
 GROUP_SPAN = 2.5            # a group of impulses spans at most this many times click_group_ms
 
 

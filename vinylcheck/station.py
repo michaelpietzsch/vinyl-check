@@ -32,6 +32,9 @@ from .api.common import (CHECK_KINDS, DISCOGS_ACCOUNT, KIND_LABEL, log, _setting
                          TRIM_MIN_S)
 
 
+QUIET_LIMITS = "grading_quiet_limits"      # settings row: limits for clicks in quiet passages set in the interface
+
+
 class Station:
     """One installation of vinyl-check, as the web interface sees it. `cfg` defaults to the configuration file;
     `source_factory(device, rate, channels, fmt)` replaces the capture source (tests); `desktop`: the desktop app
@@ -51,6 +54,8 @@ class Station:
                     object.__setattr__(self.cfg, k, _setting_value(SETTINGS[k], raw))
                 except ValueError:
                     pass
+        self.grading_defaults = self.cfg.grading           # as configured, before the limits set in the interface
+        self._apply_quiet_limits()
         self.worker = Worker(self.cfg, self.db)
 
         # arecord (ALSA) on the Pi, PortAudio on macOS/Windows: chosen once at startup (a typo in audio_backend stops
@@ -101,6 +106,7 @@ class Station:
         self.ui_events: list = []
 
         self.genres_missed: dict[int, float] = {}          # record id → when Discogs could not be asked (retry later)
+        self.formats_missed: dict[int, float] = {}
 
         self.worker.on_master = lambda rec_id, res: self.push_event(
             "master", i18n.msg("api.event_master_done" if res.get("ok") else "api.event_master_mismatch", id=rec_id),
@@ -295,8 +301,8 @@ class Station:
 
     def after_sync(self) -> None:
         """After a Discogs sync: the condition snapshot of every record held once in the collection follows Discogs
-        (the record list shows it), and records without genres and styles get them (from the synced collection, no
-        further requests)."""
+        (the record list shows it), and records without genres and styles or without a format get them (from the
+        synced collection, no further requests)."""
         for r in self.db.q("SELECT id, discogs_release_id, discogs_media_condition FROM records WHERE discogs_release_id IS NOT NULL"):
             cs = [e for e in self.dc.releases() if e.get("release_id") == int(r["discogs_release_id"])]
             if len(cs) == 1 and cs[0].get("media") and cs[0]["media"] != r["discogs_media_condition"]:
@@ -308,6 +314,36 @@ class Station:
                         log.info("Record %s: repeat rule from its Discogs genres, sides counted again", r["id"])
                 except Exception:  # noqa: BLE001
                     log.exception("Genres of record %s", r["id"])
+        for r in self.db.q("SELECT * FROM records WHERE discogs_format IS NULL AND discogs_release_id IS NOT NULL"):
+            if "format" in (self.dc.entry(r["discogs_release_id"]) or {}):
+                try:
+                    if self.ensure_format(r):
+                        log.info("Record %s: size from its Discogs format, sides graded again", r["id"])
+                except Exception:  # noqa: BLE001
+                    log.exception("Format of record %s", r["id"])
+
+    def ensure_format(self, r: dict) -> bool:
+        """Fetch the Discogs format of a record once and keep it on it: it gives the record's size
+        (analysis.record_size) unless one was chosen. When that changes the limits the record is graded with, its
+        sides are graded again; returns True then."""
+        if r.get("discogs_format") is not None or not r.get("discogs_release_id"):
+            return False
+        if time.time() - self.formats_missed.get(r["id"], 0) < 600:
+            return False
+        try:
+            fmt = self.dc.release_format(int(r["discogs_release_id"]))
+        except Exception:  # noqa: BLE001 — Discogs unreachable or an odd answer: the size stays unknown, retry later
+            self.formats_missed[r["id"]] = time.time()
+            return False
+        before = self.gcfg_for_record(r)
+        r["discogs_format"] = fmt
+        self.db.update_record(r["id"], discogs_format=fmt)
+        if self.gcfg_for_record(r) == before:
+            return False
+        for rec in self.db.recordings(r["id"]):
+            self.recount(rec["id"])
+        self.ref_cache["key"] = None
+        return True
 
     def learn_model(self) -> dict | None:
         return self.learn["model"] if self.cfg.learn_enabled else None
@@ -328,6 +364,40 @@ class Station:
                           "WHERE r.id = ?", (rec_id,)) or {}
         rule = analysis.record_repeat_rule(row, self.cfg.analysis.repeat_rule)["mode"]
         return replace(self.cfg.analysis, repeat_rule=rule, mono=bool(row.get("mono")))
+
+    def gcfg_for_record(self, record: dict | None) -> grading.GradingConfig:
+        """The limits a record is graded with (analysis.record_grading)."""
+        return analysis.record_grading(record, self.cfg.grading, self.cfg.clip_max_samples)
+
+    def gcfg_for(self, rec_id: int) -> grading.GradingConfig:
+        """The limits a recording is graded with: those for the size of its record."""
+        return self.gcfg_for_record(self.db.one("SELECT rc.size, rc.discogs_format FROM recordings r "
+                                                "JOIN records rc ON rc.id = r.record_id WHERE r.id = ?", (rec_id,)))
+
+    # ─── Limits for clicks in quiet passages, per record size (Settings → Grading) ──────────────────────────────
+    def _apply_quiet_limits(self) -> None:
+        """Put the limits stored in the settings, else the configured ones, into effect."""
+        new = self.grading_defaults
+        try:
+            raw = json.loads(self.db.setting(QUIET_LIMITS) or "null")
+            if raw is not None:
+                new = grading.with_quiet_limits(new, raw)
+        except ValueError:
+            log.warning("Stored limits for clicks in quiet passages are not valid: using the configured ones")
+        object.__setattr__(self.cfg, "grading", new)                   # Config is frozen; one shared instance
+
+    def set_quiet_limits(self, limits: dict | None) -> int:
+        """Store other limits for clicks in quiet passages ({"12": [...], "7": [...]}, None = as configured) and grade
+        every stored analysis again when they changed. Returns how many. Raises ValueError like
+        grading.with_quiet_limits; nothing is stored then."""
+        before = grading.quiet_limits(self.cfg.grading)
+        if limits is None:
+            self.db.x("DELETE FROM settings WHERE key = ?", (QUIET_LIMITS,))
+        else:
+            valid = grading.quiet_limits(grading.with_quiet_limits(self.grading_defaults, limits))
+            self.db.set_setting(QUIET_LIMITS, json.dumps(valid))
+        self._apply_quiet_limits()
+        return self.regrade_all(force=True) if grading.quiet_limits(self.cfg.grading) != before else 0
 
     def recount(self, rec_id: int, change=None, count: bool = True) -> tuple[dict, dict] | None:
         """Count and grade a stored analysis again from its events, with the verdicts on events and skips, the
@@ -351,7 +421,7 @@ class Station:
             if change is not None and change(metrics) is False:
                 return None
             if count and metrics.get("counts"):
-                metrics, grading_ = analysis.recount(metrics, self.db.events(rec_id), self.cfg.grading,
+                metrics, grading_ = analysis.recount(metrics, self.db.events(rec_id), self.gcfg_for(rec_id),
                                                      skip_labels=self.db.skip_labels(rec_id), warnings=warnings,
                                                      learned=self.learn_model(), learn_grade=self.cfg.learn_grade,
                                                      zero_point=self.learn_zp(r), acfg=self.acfg_for(rec_id))

@@ -223,7 +223,7 @@ def install(app: FastAPI, station: Station) -> None:
             raise HTTPException(404, i18n.msg("api.recording_not_analyzed"))
         a = r["analysis"]
         m, g, hit = analysis.what_if(a["metrics"], db.events(rec_id), db.skip_labels(rec_id), p.ignore_events,
-                                     p.ignore_skips, cfg.grading, learned=station.learn_model(),
+                                     p.ignore_skips, station.gcfg_for(rec_id), learned=station.learn_model(),
                                      learn_grade=cfg.learn_grade, zero_point=station.learn_zp(r),
                                      acfg=station.acfg_for(rec_id))
         base, bm = a.get("grading") or {}, a["metrics"]

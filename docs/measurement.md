@@ -268,7 +268,7 @@ interpolated linearly:
 |---|---|---|---|---|---|---|
 | Score | 100–90 | 90–75 | 75–55 | 55–35 | 35–15 | 15–0 |
 
-**What counts** (default, grading scheme 5):
+**What counts** (default, grading scheme 7):
 
 | Metric | NM | VG+ | VG | G+ | G | Weight |
 |---|---|---|---|---|---|---|
@@ -280,6 +280,13 @@ The side's score is the weighted mean of both scores, and the grade follows from
 - **Music only.** Clicks and crackle in pauses and noise relative to the music get their own grades for information
   but do not enter the grade. What matters is what you hear while the music plays. Noise depends heavily on the chain:
   the same silent groove measured −58 dBFS on one chain and −64 dBFS on another.
+- **Quiet passages by record size.** The limits for clicks per minute in quiet passages are 50, 100, 150, 250 and 500
+  (NM to G) since 1.7.0; before, they were 3, 10, 30, 80 and 200, which gave clean records an alarming single grade,
+  although occasional clicks between the tracks are normal even on a new record. They can be set separately for
+  7-inch and 12-inch records under *Settings → Grading*: a single has only seconds of quiet groove, so a few clicks
+  there already make a high count per minute. The size comes from the Discogs format or is chosen on the record page
+  (10-inch records and records of unknown size use the limits for 12-inch). The speed is not used for it, because
+  maxi singles run at 45 rpm as well.
 - **Weighting 90 / 10.** In loud music, most detected pops are instrument transients. Against the master, 77 % of
   the pops in the music of a loud rock record were music, but only 14 % of the clicks. Equal weighting would let
   drum hits dominate the grade.

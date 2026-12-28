@@ -190,5 +190,5 @@
   "meaning_g_plus": "clearly impaired, still usable",
   "meaning_g": "heavily worn, still plays through",
   "meaning_f": "skips or sticks",
-  "scale_note": "The grade is a suggestion derived from the measurements; the limits are starting values and not yet calibrated by ear on many records. Clicks and pops in the music decide; quiet passages lower the grade by one step at most; F only for a backward skip."
+  "scale_note": "The grade is a suggestion derived from the measurements; the limits are starting values and not yet calibrated by ear on many records. Clicks and pops in the music decide; quiet passages are shown for information (where the configuration counts them, they cost one step at most); F only for a backward skip."
 }

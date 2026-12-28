@@ -26,5 +26,8 @@
   "repeat_rule_mode_off": "Regel für diese Platte ausgeschaltet",
   "shocks": "{n} Erschütterungen (Nadel aufgesetzt, Deckel, Hand am Laufwerk) zählen nicht als Knackser.",
   "grouped": "{n} Impulse innerhalb von {ms} ms nach einem stärkeren zählen mit ihm als ein hörbarer Knackser.",
-  "not_in_grade": "Nicht in der Note: {metrics}."
+  "not_in_grade": "Nicht in der Note: {metrics}.",
+  "limits_five": "fünf Zahlen erwartet (NM, VG+, VG, G+, G)",
+  "limits_range": "jede Grenze muss zwischen 0 und {max} liegen",
+  "limits_ascending": "jede Grenze muss größer sein als die davor"
 }
