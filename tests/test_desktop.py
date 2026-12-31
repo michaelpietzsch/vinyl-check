@@ -408,6 +408,7 @@ def test_selftest(tmp_path, capsys):
     assert desktop.selftest(str(out)) == 0
     text = out.read_text(encoding="utf-8")
     assert "self-test passed" in text and "ok   analysis" in text and "IBM Plex embedded" in text
+    assert "signatures: Ed25519, ML-DSA-87 from" in text or "skip signatures" in text
     assert "self-test passed" in capsys.readouterr().out
 
 

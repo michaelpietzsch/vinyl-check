@@ -6,9 +6,13 @@ repository (`spec/README.md`, `spec/signing.md`, `spec/v1/*.schema.json`, `spec/
 `docs/station-side.md`, and `docs/connect.md` for signing in with an account). docs/vinyl-mind.md describes what the
 station does with it.
 
-- **Keys** (`StationKey`): one Ed25519 key pair per hub, a file in the state directory with mode 600. Only the public
-  key leaves the station; the private key is never stored in the database, returned by the API or logged, and it is
-  deleted when the station leaves.
+- **Keys** (`StationKey`, signatures.py): one key pair per hub, a file in the state directory with mode 600. Only the
+  public key leaves the station; the private key is never stored in the database, returned by the API or logged, and
+  it is deleted when the station leaves. New keys are ML-DSA-87, which a quantum computer does not break, where the
+  hub and this installation both know it, else Ed25519. The algorithm belongs to the key: the station records the
+  hub's key of the same algorithm when it joins and from then on speaks and accepts nothing else.
+- **Moving** (`VinylMind._start_move`): a station that joined with Ed25519 replaces its key by itself once the hub
+  offers ML-DSA-87, and stays the same station. There is no way back to Ed25519.
 - **Joining**: with an account (`docs/connect.md`: flow A, the browser on this computer returns to the engine's
   loopback address; flow B, a code to confirm on a phone), or with an invitation code / the operator's approval for
   hubs without accounts. The secrets of these flows (one-time code, PKCE verifier, device code, invitation, binding)
@@ -49,14 +53,12 @@ import webbrowser
 from pathlib import Path
 
 import numpy as np
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, detect, i18n, learning, network, tls
+from . import __version__, detect, i18n, learning, network, signatures, tls
+from .signatures import EDDSA, MLDSA87
 
 log = logging.getLogger("vinylcheck.vinylmind")
 
@@ -99,7 +101,10 @@ TOKEN_RE = r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}"
 PROFILE_ID_RE = r"[A-Za-z0-9_-]{16,64}"
 INVITATION_RE = r"[A-Za-z0-9_-]{8,64}"
 JWS_RE = r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
-MODEL_TYPE = "vinyl-mind-model+json"
+MODEL_TYPE, SUCCESSION_TYPE = "vinyl-mind-model+json", "vinyl-mind-succession+json"
+# First line of a signed request, per algorithm of the station's key
+REQUEST_PREFIX = {EDDSA: "vinyl-mind-request-v1", MLDSA87: "vinyl-mind-request-v2"}
+KEY_CHANGE_PREFIX = "vinyl-mind-key-v1"         # first line of what a new key signs when it replaces the old one
 
 
 class Account:
@@ -134,11 +139,14 @@ HUB_ERRORS = ("invitation_invalid", "invitation_required", "client_not_accepted"
               "join_limit", "pending", "unknown_key", "stale", "bad_signature", "replayed", "unsigned",
               "malformed_signature", "bad_client", "binding_invalid", "binding_required", "too_many_profiles",
               "feature_version_not_accepted", "detector_version_not_accepted", "withdrawn", "bad_profile_id",
-              "too_large", "length_required", "not_found")
+              "too_large", "length_required", "not_found", "signature_retired")
 ACCOUNT_ERRORS = ("invalid_request", "invalid_grant", "access_denied", "authorization_pending", "slow_down",
                   "expired_token", "rate_limited")
 # Hub errors after which the station's key is of no use any more: dropped here too (VinylMind._disconnected)
 DISCONNECTED = ("revoked", "unknown_key")
+# Answers to a change of key that settle it: the hub has not taken the new key, the old one goes on
+MOVE_REFUSED = ("bad_proof", "bad_key", "key_in_use", "key_current", "invalid", "not_found", "too_large")
+MOVE_REFUSED_STATUS = (404, 405, 413, 431)      # the same from a proxy, without a code of the hub
 
 
 class HubError(i18n.MessageError):
@@ -148,6 +156,12 @@ class HubError(i18n.MessageError):
     def __init__(self, message, code: str | None = None, status: int | None = None, retry_after: float | None = None):
         super().__init__(message)
         self.code, self.status, self.retry_after = code, status, retry_after
+
+
+def _unsupported() -> HubError:
+    """The hub or a key wants an algorithm this installation does not have."""
+    return HubError(i18n.msg("vinylmind.signature_unsupported", version=signatures.CRYPTOGRAPHY),
+                    code="signature_unsupported")
 
 
 # ─── Encodings (spec/signing.md) ───────────────────────────────────────────────────────────────────────────────────
@@ -167,7 +181,7 @@ def unb64u(text: str) -> bytes:
 
 
 def fingerprint(raw_public: bytes) -> str:
-    """`SHA256:` and the SHA-256 of the raw 32-byte public key in standard base64 without padding."""
+    """`SHA256:` and the SHA-256 of the raw public key in standard base64 without padding."""
     return "SHA256:" + base64.b64encode(hashlib.sha256(raw_public).digest()).decode("ascii").rstrip("=")
 
 
@@ -283,17 +297,17 @@ def accepts_client(patterns, client: str = CLIENT) -> bool:
 # ─── Keys ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 class StationKey:
-    """One Ed25519 key pair of the station for one hub. The private key stays inside this object and its file (mode
-    600): it is never written to the database, returned by the API or logged (repr shows only the fingerprint)."""
+    """One key pair of the station for one hub (`alg`: signatures.EDDSA or MLDSA87). The private key stays inside this
+    object and its file (mode 600): it is never written to the database, returned by the API or logged (repr shows
+    only the fingerprint)."""
 
-    def __init__(self, private: Ed25519PrivateKey):
+    def __init__(self, private: signatures.PrivateKey):
         self._private = private
-        self.public_raw = private.public_key().public_bytes(serialization.Encoding.Raw,
-                                                            serialization.PublicFormat.Raw)
+        self.alg, self.public_raw = private.alg, private.public_raw
         self.fingerprint = fingerprint(self.public_raw)
 
     def __repr__(self) -> str:
-        return f"StationKey({self.fingerprint})"
+        return f"StationKey({self.alg}, {self.fingerprint})"
 
     @property
     def public_b64u(self) -> str:
@@ -303,8 +317,8 @@ class StationKey:
         return self._private.sign(data)
 
     @classmethod
-    def generate(cls) -> StationKey:
-        return cls(Ed25519PrivateKey.generate())
+    def generate(cls, alg: str) -> StationKey:
+        return cls(signatures.PrivateKey.generate(alg))
 
     @classmethod
     def load(cls, path: Path) -> StationKey | None:
@@ -316,22 +330,17 @@ class StationKey:
         if os.name == "posix" and path.stat().st_mode & 0o077:
             log.warning("Vinyl-Mind key file %s was readable by others; permissions set to 600", path)
             os.chmod(path, 0o600)
-        key = serialization.load_pem_private_key(pem, password=None)
-        if not isinstance(key, Ed25519PrivateKey):
-            raise ValueError(f"{path} does not hold an Ed25519 key")
-        return cls(key)
+        return cls(signatures.PrivateKey.from_pem(pem))
 
     def save(self, path: Path) -> None:
         """Write the key with mode 600 (the file is created with that mode before any content goes in)."""
-        pem = self._private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                          serialization.NoEncryption())
         path.parent.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(path.parent, 0o700)
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(pem)
+            f.write(self._private.pem())
         os.chmod(tmp, 0o600)                             # independent of the umask
         os.replace(tmp, path)
 
@@ -343,62 +352,102 @@ class StationKey:
             pass
 
 
-def key_file(state_dir, server_fp: str, pending: bool = False) -> Path:
-    """Where the station's key for one hub lives. `pending`: a key made for a join that has not succeeded yet."""
+def key_file(state_dir, server_fp: str, alg: str, pending: bool = False) -> Path:
+    """Where the station's key for one hub lives, named after the hub's key of the same algorithm. `pending`: a key
+    made for a join that has not succeeded yet. ML-DSA keys have an ending of their own, so that a version before 1.8,
+    put back over this one, misses its key instead of failing on one it cannot read."""
     name = hashlib.sha256(server_fp.encode("utf-8")).hexdigest()[:32]
-    return Path(state_dir) / KEY_DIR / f"{name}{'.new' if pending else ''}.key"
+    return Path(state_dir) / KEY_DIR / f"{name}{'.new' if pending else ''}{'.mldsa' if alg == MLDSA87 else ''}.key"
 
 
 # ─── Signed requests and signed documents (spec/signing.md) ────────────────────────────────────────────────────────
 
-def request_message(server_fp: str, method: str, target: str, body: bytes, timestamp: str, nonce: str,
+def request_message(alg: str, server_fp: str, method: str, target: str, body: bytes, timestamp: str, nonce: str,
                     key_fp: str) -> bytes:
-    """The eight lines a station signs: prefix, server key, method, path and query as sent, body hash, timestamp,
-    nonce, station key; joined with a line feed, none at the end."""
-    return "\n".join(("vinyl-mind-request-v1", server_fp, method.upper(), target, hashlib.sha256(body).hexdigest(),
+    """The eight lines a station signs: prefix of the algorithm, server key, method, path and query as sent, body
+    hash, timestamp, nonce, station key; joined with a line feed, none at the end."""
+    return "\n".join((REQUEST_PREFIX[alg], server_fp, method.upper(), target, hashlib.sha256(body).hexdigest(),
                       timestamp, nonce, key_fp)).encode("utf-8")
+
+
+def key_change_message(server_fp: str, old_fp: str, new_fp: str) -> bytes:
+    """What a new station key signs to show that the station holds it: prefix, the hub's key of the new algorithm, the
+    old and the new station key."""
+    return "\n".join((KEY_CHANGE_PREFIX, server_fp, old_fp, new_fp)).encode("utf-8")
 
 
 def sign_headers(key: StationKey, server_fp: str, method: str, target: str, body: bytes, now: float | None = None,
                  nonce: str | None = None) -> dict:
-    """The signature headers of one request, with a new nonce each time."""
+    """The signature headers of one request, with a new nonce each time. `server_fp` is the fingerprint of the hub's
+    key of the same algorithm as `key`."""
     ts = str(int(now if now is not None else time.time()))
     nonce = nonce or b64u(secrets.token_bytes(16))
-    sig = key.sign(request_message(server_fp, method, target, body, ts, nonce, key.fingerprint))
+    sig = key.sign(request_message(key.alg, server_fp, method, target, body, ts, nonce, key.fingerprint))
     return {"Vinyl-Mind-Key": key.fingerprint, "Vinyl-Mind-Timestamp": ts, "Vinyl-Mind-Nonce": nonce,
             "Vinyl-Mind-Signature": b64u(sig)}
 
 
-def verify_jws(token, public_raw: bytes, kid: str, typ: str = MODEL_TYPE) -> dict:
-    """Check a signed model before anything in it is used: three parts, the header {"alg": "EdDSA", "typ", "kid"}
-    with `kid` the accepted server fingerprint, the signature with the accepted key; only then is the payload parsed,
-    and its `server` must equal `kid`. Returns the payload; raises HubError (code "model_rejected")."""
-    def bad(key, **p):
-        return HubError(i18n.msg(f"vinylmind.{key}", **p), code="model_rejected")
+class _BadJWS(Exception):
+    """Why a signed document is refused: a message of the catalog."""
+
+    def __init__(self, key: str, **params):
+        self.message = i18n.msg(f"vinylmind.{key}", **params)
+
+
+def _open_jws(token, public_raw: bytes, kid: str, alg: str, typ: str) -> dict:
+    """The payload of a JWS, after its header and signature were checked against one accepted key: raw, with its
+    fingerprint `kid` and its algorithm `alg` as recorded with the key (the header has to name the same, it never
+    chooses). Raises _BadJWS, or HubError if this installation cannot do the algorithm."""
     if not isinstance(token, str) or len(token) > MAX_RESPONSE_BYTES or not re.fullmatch(JWS_RE, token):
-        raise bad("model_unsigned")
+        raise _BadJWS("model_unsigned")
     head_b64, payload_b64, sig_b64 = token.split(".")
     try:
         header = strict_json(unb64u(head_b64))
     except (ValueError, UnicodeDecodeError):
-        raise bad("model_unsigned") from None
-    if not isinstance(header, dict) or header.get("alg") != "EdDSA" or header.get("typ") != typ:
-        raise bad("model_unsigned")
+        raise _BadJWS("model_unsigned") from None
+    if not isinstance(header, dict) or header.get("alg") != alg or header.get("typ") != typ:
+        raise _BadJWS("model_unsigned")
     if header.get("kid") != kid:
-        raise bad("model_wrong_key", fp=short_fingerprint(str(header.get("kid"))[:60]) or "–")
+        raise _BadJWS("model_wrong_key", fp=short_fingerprint(str(header.get("kid"))[:60]) or "–")
     try:
-        Ed25519PublicKey.from_public_bytes(public_raw).verify(unb64u(sig_b64),
-                                                              f"{head_b64}.{payload_b64}".encode("ascii"))
-    except (InvalidSignature, ValueError):
-        raise bad("model_bad_signature") from None
+        good = signatures.verify(alg, public_raw, unb64u(sig_b64), f"{head_b64}.{payload_b64}".encode("ascii"))
+    except signatures.Unavailable:
+        raise _unsupported() from None
+    except ValueError:
+        good = False
+    if not good:
+        raise _BadJWS("model_bad_signature")
     try:
         payload = strict_json(unb64u(payload_b64))
     except (ValueError, UnicodeDecodeError):
-        raise bad("model_invalid", error="payload") from None
-    if not isinstance(payload, dict) or payload.get("server") != kid:
-        raise bad("model_wrong_key", fp=short_fingerprint(str((payload or {}).get("server"))[:60]
-                                                         if isinstance(payload, dict) else "") or "–")
+        raise _BadJWS("model_invalid", error="payload") from None
+    if not isinstance(payload, dict):
+        raise _BadJWS("model_invalid", error="payload")
     return payload
+
+
+def verify_jws(token, public_raw: bytes, kid: str, alg: str, typ: str = MODEL_TYPE) -> dict:
+    """Check a signed model before anything in it is used: three parts, the header {"alg", "typ", "kid"} with the
+    accepted server key's algorithm and fingerprint, the signature with that key; only then is the payload parsed, and
+    its `server` must equal `kid`. Returns the payload; raises HubError (code "model_rejected")."""
+    try:
+        payload = _open_jws(token, public_raw, kid, alg, typ)
+        if payload.get("server") != kid:
+            raise _BadJWS("model_wrong_key", fp=short_fingerprint(str(payload.get("server"))[:60]) or "–")
+    except _BadJWS as e:
+        raise HubError(e.message, code="model_rejected") from None
+    return payload
+
+
+def verify_succession(token, old_public: bytes, new_fp: str) -> bool:
+    """Did the hub's Ed25519 key state that the ML-DSA-87 key with the fingerprint `new_fp` is the same hub's
+    (spec/signing.md, "From one server key to the next")? Both fingerprints are computed here from the keys."""
+    old_fp = fingerprint(old_public)
+    try:
+        return _open_jws(token, old_public, old_fp, EDDSA, SUCCESSION_TYPE) == {
+            "spec": "vinyl-mind/succession", "from": old_fp, "to": new_fp, "alg": MLDSA87}
+    except _BadJWS:
+        return False
 
 
 # ─── Validation (the JSON schemas of spec/v1, checked by hand) ─────────────────────────────────────────────────────
@@ -882,19 +931,19 @@ class Client:
 
     # ─── Endpoints (docs/api.md) ───────────────────────────────────────────────────────────────────────────────────
     def server_info(self) -> dict:
-        """GET /v1/server (unsigned), checked: the public key must match the fingerprint. Adds `skew_s`, the hub's
-        clock minus this computer's."""
+        """GET /v1/server (unsigned), checked: every public key must match its fingerprint, and the hub's ML-DSA-87 key
+        must be the one its Ed25519 key names as its successor. `public_key`, `fingerprint` and `alg` are the key a
+        new station takes (`alg` None: the hub accepts no algorithm this installation can do); `keys` holds all of
+        them by algorithm, `algs` the algorithms a station's key may have, `lists_keys` whether the hub knows the
+        field `alg`. Adds `skew_s`, the hub's clock minus this computer's."""
         _, _, info = self.request("GET", f"{API}/server", signed=False)
         if not isinstance(info, dict):
             raise HubError(i18n.msg("vinylmind.server_bad", error="no object"))
-        try:
-            raw = unb64u(info.get("public_key"))
-            Ed25519PublicKey.from_public_bytes(raw)
-        except (TypeError, ValueError):
-            raise HubError(i18n.msg("vinylmind.server_bad", error="public_key")) from None
-        if len(raw) != 32 or info.get("fingerprint") != fingerprint(raw):
-            raise HubError(i18n.msg("vinylmind.server_bad", error="fingerprint"))
-        out = {"public_key": info["public_key"], "fingerprint": info["fingerprint"],
+        keys, algs = self._server_keys(info)
+        alg = next((a for a in signatures.ALGORITHMS if a in algs and signatures.available(a)), None)
+        shown = keys[alg or next((a for a in signatures.ALGORITHMS if a in algs), EDDSA)]
+        out = {"public_key": shown["public_key"], "fingerprint": shown["fingerprint"], "alg": alg, "keys": keys,
+               "algs": algs, "lists_keys": "keys" in info,
                "name": str(info.get("name") or "")[:100], "version": str(info.get("version") or "")[:40],
                "join": info.get("join") if info.get("join") in ("approval", "invitation") else None,
                "feature_versions": [v for v in info.get("feature_versions") or [] if _int(v)][:20],
@@ -906,10 +955,50 @@ class Client:
             out["connect_url"] = _web_url(info[Account.SERVER_FIELD], Account.SERVER_FIELD)
         return out
 
-    def join(self, invitation: str | None = None, binding: str | None = None) -> dict:
+    @staticmethod
+    def _server_keys(info: dict) -> tuple[dict, list]:
+        """({algorithm: {"public_key", "fingerprint"}}, the algorithms a station's key may have) of the answer to GET
+        /v1/server. The Ed25519 key at the top is always there; `keys` lists what the hub accepts, a hub without it
+        (before version 0.2) knows only Ed25519. Algorithms this version does not know are left out."""
+        def bad(field: str) -> HubError:
+            return HubError(i18n.msg("vinylmind.server_bad", error=field))
+
+        def key(entry: dict, alg: str) -> tuple[bytes, dict]:
+            try:
+                raw = unb64u(entry.get("public_key"))
+                signatures.check_public(alg, raw)
+            except (TypeError, ValueError):
+                raise bad("public_key") from None
+            if entry.get("fingerprint") != fingerprint(raw):
+                raise bad("fingerprint")
+            return raw, {"public_key": entry["public_key"], "fingerprint": entry["fingerprint"]}
+
+        ed_raw, ed = key(info, EDDSA)
+        keys, algs = {EDDSA: ed}, []
+        if "keys" not in info:
+            return keys, [EDDSA]
+        if not isinstance(info["keys"], list):
+            raise bad("keys")
+        for entry in info["keys"][:20]:
+            alg = entry.get("alg") if isinstance(entry, dict) else None
+            if alg not in signatures.ALGORITHMS:
+                continue
+            _, k = key(entry, alg)
+            if alg in algs or (alg == EDDSA and k != ed):
+                raise bad("keys")
+            if alg == MLDSA87 and not verify_succession(entry.get("succession"), ed_raw, k["fingerprint"]):
+                raise bad("succession")
+            keys[alg] = k
+            algs.append(alg)
+        return keys, algs
+
+    def join(self, invitation: str | None = None, binding: str | None = None, *, with_alg: bool = False) -> dict:
         """POST /v1/join, signed with the new key itself. The invitation and the binding are sent only when there is
-        one, and never logged."""
+        one, and never logged; `with_alg`: name the key's algorithm also when it is Ed25519 (a hub that lists `keys`;
+        older ones know no other algorithm and refuse the field)."""
         body = {"public_key": self.key.public_b64u}
+        if with_alg or self.key.alg != EDDSA:
+            body["alg"] = self.key.alg
         if invitation:
             body["invitation"] = invitation
         if binding:
@@ -918,6 +1007,22 @@ class Client:
         if not isinstance(r, dict) or r.get("status") not in ("active", "pending") \
                 or r.get("station") != self.key.fingerprint or r.get("server") != self.server_fp:
             raise HubError(i18n.msg("vinylmind.server_bad", error="join"))
+        return r
+
+    def probe(self) -> None:
+        """GET /v1/server with a signature no one checks there: do headers of this size get through? An ML-DSA-87
+        signature is 6 KiB long, and a proxy in between may refuse that."""
+        self.request("GET", f"{API}/server")
+
+    def move_key(self, new: StationKey, server_fp: str) -> dict:
+        """PUT /v1/me/key, signed with the old key: from the answer on, the hub knows this station by `new` alone.
+        `server_fp` is the hub's key of the new key's algorithm."""
+        proof = new.sign(key_change_message(server_fp, self.key.fingerprint, new.fingerprint))
+        _, _, r = self.request("PUT", f"{API}/me/key", {"alg": new.alg, "public_key": new.public_b64u,
+                                                        "proof": b64u(proof)})
+        if not isinstance(r, dict) or r.get("status") not in ("active", "pending") \
+                or r.get("station") != new.fingerprint or r.get("server") != server_fp:
+            raise HubError(i18n.msg("vinylmind.server_bad", error="key"))
         return r
 
     def me(self) -> dict:
@@ -1089,6 +1194,34 @@ def _pkce() -> tuple[str, str]:
 
 # ─── Vinyl-Mind on this station ────────────────────────────────────────────────────────────────────────────────────
 
+def _alg(j: dict) -> str:
+    """The algorithm of a stored key; what was stored before version 1.8 has none and is Ed25519."""
+    return j.get("alg") or EDDSA
+
+
+def _vouched(info: dict) -> list[str]:
+    """The fingerprints that name the hub's key a new station takes (`info`: Client.server_info): its own, and for the
+    ML-DSA-87 key also that of the Ed25519 key which names it as its successor. Never the other way round: anyone can
+    present the hub's ML-DSA-87 key next to an Ed25519 key of their own."""
+    return [info["fingerprint"]] + ([info["keys"][EDDSA]["fingerprint"]] if info["alg"] == MLDSA87 else [])
+
+
+def _signature_note(alg: str | None, offered) -> dict | None:
+    """What to say about the algorithm: that this installation cannot do any the hub accepts (`alg` None), or that it
+    stays with Ed25519 although the hub offers ML-DSA-87. None when there is nothing to say."""
+    if alg is None:
+        return _unsupported().message
+    if alg == EDDSA and MLDSA87 in (offered or ()) and not signatures.available(MLDSA87):
+        return i18n.msg("vinylmind.signature_old", version=signatures.CRYPTOGRAPHY)
+    return None
+
+
+def _key_now(info: dict, j: dict) -> str | None:
+    """The fingerprint the hub shows now (`info`: Client.server_info) for the key of the algorithm this station
+    accepted; None if it has none of that algorithm any more. Anything but the accepted one is another key."""
+    return (info["keys"].get(_alg(j)) or {}).get("fingerprint")
+
+
 class VinylMind:
     """Switches, server, joined state, contributions, global models and the prior of one station.
 
@@ -1142,8 +1275,20 @@ class VinylMind:
             if isinstance(p, dict) and p.get("source") == "server":
                 self._put(S_PRIOR, None)
         StationKey.delete(self.state_dir / LEGACY_KEY_FILE)
-        for stale in (self.state_dir / KEY_DIR).glob("*.new.key") if (self.state_dir / KEY_DIR).is_dir() else ():
-            StationKey.delete(stale)                    # a join that never finished (the engine stopped meanwhile)
+        if (self.state_dir / KEY_DIR).is_dir():          # joins that never finished (the engine stopped meanwhile)
+            for stale in [f for end in ("*.new.key", "*.new.mldsa.key") for f in (self.state_dir / KEY_DIR).glob(end)]:
+                StationKey.delete(stale)
+        j = self.joined()
+        if j and _alg(j) == MLDSA87:
+            old = ((j.get("server") or {}).get("fingerprints") or {}).get(EDDSA)
+            if old:                                      # the engine stopped between a change of key and its end
+                StationKey.delete(key_file(self.state_dir, old, EDDSA))
+        if j and j.get("status") == "key_lost":
+            try:
+                if self._key(j):                         # it is back, or an older version could not read it
+                    self._set_join(status="active")
+            except HubError:
+                pass
 
     # ─── Stored state ──────────────────────────────────────────────────────────────────────────────────────────────
     def _get(self, key: str, default=None):
@@ -1193,11 +1338,29 @@ class VinylMind:
         return Client(url, key, server_fp, abort=self.busy, **self.client_options)
 
     def _key(self, j: dict) -> StationKey | None:
+        """The station's key from its file, or None if it is gone or another one. HubError (signature_unsupported) if
+        it is there but this installation cannot use it (any more): that is no lost key."""
         try:
-            key = StationKey.load(key_file(self.state_dir, j["fingerprint"]))
+            key = StationKey.load(key_file(self.state_dir, j["fingerprint"], _alg(j)))
+        except signatures.Unavailable:
+            raise _unsupported() from None
         except (OSError, ValueError):
             return None
-        return key if key and key.fingerprint == j.get("station") else None
+        return key if key and key.alg == _alg(j) and key.fingerprint == j.get("station") else None
+
+    def _signing(self, j: dict) -> tuple[dict, StationKey | None]:
+        """The joined state and the key to sign with (None: it is lost). A change of key that was cut off is finished
+        first, since until then it is not known which of the two keys the hub knows."""
+        if j.get("next"):
+            j = self._finish_move(j)
+        return j, self._key(j)
+
+    def _delete_keys(self, j: dict, keep: Path | None = None) -> None:
+        """Delete the key files of the joined state `j`, also the one of an open change of key."""
+        for k in (j, j.get("next")):
+            path = key_file(self.state_dir, k["fingerprint"], _alg(k)) if k and k.get("fingerprint") else None
+            if path and path != keep:
+                StationKey.delete(path)
 
     def _retrain(self) -> None:
         try:
@@ -1238,7 +1401,16 @@ class VinylMind:
         m = self._get(S_MODEL, {}) or {}
         prior = self._get(S_PRIOR)
         url = self.url()
-        key = self._key(j) if j else None
+        facts = (j or {}).get("server") or {}
+        key, alg = None, _alg(j) if j else EDDSA
+        try:
+            key = self._key(j) if j else None
+        except HubError:
+            alg = None
+        # every fingerprint that names the accepted key: the operator may publish either
+        names = [{"alg": _alg(j), "fingerprint": j.get("fingerprint")}] if j else []
+        if j and _alg(j) == MLDSA87 and (facts.get("fingerprints") or {}).get(EDDSA):
+            names.append({"alg": EDDSA, "fingerprint": facts["fingerprints"][EDDSA]})
         in_use = prior.get("ref") if isinstance(prior, dict) and prior.get("source") == "server" else None
         current = (m.get("checked") or {}).get(str(in_use)) if in_use is not None else None
         latest = max((int(v) for v in (m.get("checked") or {})), default=None)
@@ -1253,7 +1425,8 @@ class VinylMind:
             "state": j.get("status", "pending") if j else "not_joined",
             "joined": {"url": j["url"], "name": j.get("name"), "fingerprint": j.get("fingerprint"),
                        "joined_at": j.get("joined_at"), "via": j.get("via"), "site": j.get("site"),
-                       "matches_url": j["url"] == url} if j else None,
+                       "matches_url": j["url"] == url, "alg": _alg(j), "fingerprints": names} if j else None,
+            "signature_note": _signature_note(alg, facts.get("algs")),
             "station_fingerprint": key.fingerprint if key else None,
             "client": CLIENT, "client_rejected": bool(j and j.get("client_rejected") == __version__),
             "feature_version": self.feature_version, "feature_supported": self._feature_supported(j),
@@ -1325,6 +1498,9 @@ class VinylMind:
         if info["connect_url"]:
             connect = {"site": urllib.parse.urlsplit(info["connect_url"]).hostname}
         return {"url": url, "name": info["name"], "version": info["version"], "fingerprint": info["fingerprint"],
+                "alg": info["alg"], "signature_note": _signature_note(info["alg"], info["algs"]),
+                "fingerprints": [{"alg": a, "fingerprint": k["fingerprint"]} for f in _vouched(info)
+                                 for a, k in info["keys"].items() if k["fingerprint"] == f],
                 "join": info["join"], "connect": connect, "client": CLIENT,
                 "client_accepted": accepts_client(info["clients"]),
                 "feature_versions": info["feature_versions"],
@@ -1332,12 +1508,69 @@ class VinylMind:
                 "detector_supported": not info["detector_versions"] or detect.VERSION in info["detector_versions"],
                 "skew_s": info["skew_s"],
                 "skew_warning": info["skew_s"] is not None and abs(info["skew_s"]) > SKEW_WARN_S,
-                "same_key": (j["fingerprint"] == info["fingerprint"]) if j and j["url"] == url else None}
+                "same_key": (_key_now(info, j) == j["fingerprint"]) if j and j["url"] == url else None}
 
     @staticmethod
     def _server_facts(info: dict) -> dict:
         return {k: info[k] for k in ("feature_versions", "detector_versions", "clients", "join")} | {
-            "checked_at": time.time(), "connect": bool(info.get("connect_url"))}
+            "checked_at": time.time(), "connect": bool(info.get("connect_url")), "algs": info["algs"],
+            "fingerprints": {a: k["fingerprint"] for a, k in info["keys"].items()}}
+
+    # ─── From Ed25519 to ML-DSA-87 (spec/signing.md, "From one station key to the next") ───────────────────────────
+    def _start_move(self, j: dict, info: dict) -> dict:
+        """Give the station an ML-DSA-87 key in place of its Ed25519 one, if the hub offers that and this installation
+        can do it. The hub's new key needs no question to the user: `server_info` has verified that the key accepted
+        before names it. Returns the joined state, changed or not; raises HubError while the outcome is open.
+
+        There is no way back once the hub has the new key, so a request with a signature of the new size is tried
+        first, on a path where nothing depends on it."""
+        if _alg(j) != EDDSA or MLDSA87 not in info["algs"]:
+            return j
+        if not signatures.available(MLDSA87):
+            log.info("Vinyl-Mind: the station keeps its Ed25519 key: %s", signatures.missing_reason())
+            return j
+        server, new = info["keys"][MLDSA87], StationKey.generate(MLDSA87)
+        try:
+            self._client(j["url"], new, server["fingerprint"]).probe()
+        except HubError as e:
+            if e.code == "recording":
+                raise
+            log.warning("Vinyl-Mind: the station keeps its Ed25519 key for now, a request with an ML-DSA-87 signature "
+                        "does not reach %s: %s", j["url"], i18n.render(e.message, "en"))
+            return j
+        # written down before the key is, and the key before it is sent: whatever is cut off here can be finished
+        j = self._set_join(next={"alg": new.alg, "server_key": server["public_key"], "fingerprint":
+                                 server["fingerprint"], "station": new.fingerprint})
+        new.save(key_file(self.state_dir, server["fingerprint"], new.alg))
+        return self._finish_move(j)
+
+    def _finish_move(self, j: dict) -> dict:
+        """Send the new key of `j["next"]` to the hub and make it the station's key. If the hub refuses it, the old key
+        goes on and a later look at the hub's keys tries again with another one. If the old key is unknown, an
+        earlier answer was lost and the hub has the new key already: the station asks with that one. Raises HubError
+        when neither is certain (no connection, both keys unknown); the change then stays open."""
+        nxt, status = j["next"], None
+        new, old = self._key(nxt), self._key(j)
+        if new is None:                                  # cut off before the key was written, so nothing was sent
+            return self._set_join(next=None)
+        if old is not None:
+            try:
+                status = self._client(j["url"], old, j["fingerprint"]).move_key(new, nxt["fingerprint"])["status"]
+            except HubError as e:
+                if e.code in MOVE_REFUSED or e.status in MOVE_REFUSED_STATUS:
+                    log.warning("Vinyl-Mind: %s did not take the station's new key (%s); the old one stays", j["url"],
+                                e.code or e.status)
+                    StationKey.delete(key_file(self.state_dir, nxt["fingerprint"], _alg(nxt)))
+                    return self._set_join(next=None)
+                if e.code != "unknown_key":
+                    raise
+        if status is None:
+            status = self._client(j["url"], new, nxt["fingerprint"]).me()["status"]
+        moved = self._set_join(alg=new.alg, server_key=nxt["server_key"], fingerprint=nxt["fingerprint"],
+                               station=new.fingerprint, status=status, checked_at=time.time(), next=None)
+        StationKey.delete(key_file(self.state_dir, j["fingerprint"], _alg(j)))
+        log.info("Vinyl-Mind: this station now signs with %s, as %s", new.alg, new.fingerprint)
+        return moved
 
     # ─── Joining with an invitation code or the operator's approval ────────────────────────────────────────────────
     def _check_can_join(self, url: str, reconnect: bool = False) -> dict | None:
@@ -1367,17 +1600,19 @@ class VinylMind:
             want = str(fingerprint_ or "").strip()
             if not want:
                 raise HubError(i18n.msg("vinylmind.confirm_fingerprint"), code="confirm_fingerprint")
-            if want != info["fingerprint"]:
+            if want not in _vouched(info):
                 raise HubError(i18n.msg("vinylmind.key_changed", got=info["fingerprint"], want=want),
                                code="key_changed")
+            if not info["alg"]:
+                raise _unsupported()
             invitation = (invitation or "").strip() or None
             if invitation and not re.fullmatch(INVITATION_RE, invitation):
                 raise HubError(i18n.msg("vinylmind.err_invitation_invalid"), code="invitation_invalid")
-            key = StationKey.generate()
-            pending = key_file(self.state_dir, info["fingerprint"], pending=True)
+            key = StationKey.generate(info["alg"])
+            pending = key_file(self.state_dir, info["fingerprint"], key.alg, pending=True)
             key.save(pending)
             try:
-                r = self._client(url, key, info["fingerprint"]).join(invitation)
+                r = self._client(url, key, info["fingerprint"]).join(invitation, with_alg=info["lists_keys"])
             except HubError:
                 StationKey.delete(pending)
                 raise
@@ -1388,19 +1623,19 @@ class VinylMind:
         """Make a successful join the station's state: the pending key becomes the hub's key (the previous key of a
         reconnect or of a revoked station is replaced), the accepted server key is stored."""
         old = self.joined()
-        if old and old.get("fingerprint") != info["fingerprint"]:
-            StationKey.delete(key_file(self.state_dir, old["fingerprint"]))     # a key for a key the hub dropped
-        os.replace(key_file(self.state_dir, info["fingerprint"], pending=True), key_file(self.state_dir,
-                                                                                         info["fingerprint"]))
+        final = key_file(self.state_dir, info["fingerprint"], key.alg)
+        os.replace(key_file(self.state_dir, info["fingerprint"], key.alg, pending=True), final)
         self._put(S_JOIN, {"url": url, "server_key": info["public_key"], "fingerprint": info["fingerprint"],
-                           "name": info.get("name") or "", "station": key.fingerprint, "status": status,
+                           "alg": key.alg, "name": info.get("name") or "", "station": key.fingerprint, "status": status,
                            "joined_at": time.time(), "checked_at": time.time(), "via": via, "site": site,
                            "server": self._server_facts(info), "client_rejected": None})
+        if old:
+            self._delete_keys(old, keep=final)
         self._put(S_SENT, None)                         # a new station sends everything anew
         self._put(S_NOTICE, None)
         m = self._get(S_MODEL)
         prior = self._get(S_PRIOR)
-        # models kept from an earlier connection (also one the hub ended) are signed by that hub's key
+        # models kept from an earlier connection (also one the hub ended) are signed by a key of that hub
         earlier = (old or {}).get("fingerprint") or (m.get("hub") if isinstance(m, dict) else None) \
             or (prior.get("hub") if isinstance(prior, dict) and prior.get("source") == "server" else None)
         if isinstance(m, dict):                         # check reports belong to the station, models to the hub
@@ -1408,7 +1643,7 @@ class VinylMind:
             for v in (m.get("checked") or {}).values():
                 v["reported"] = []
             self._put(S_MODEL, m)
-        if earlier and earlier != info["fingerprint"]:
+        if earlier and earlier not in _vouched(info):
             self._put(S_MODEL, None)
             self._drop_server_prior()
         self.dirty, self.failures, self.next_attempt, self.last_error, self.last_error_code = True, 0, 0.0, None, None
@@ -1429,17 +1664,21 @@ class VinylMind:
             self._check_can_join(url, reconnect=reconnect)
             info = self._client(url).server_info()
             self.skew_s = info["skew_s"]
-            if reconnect and j.get("status") != "key_changed" and info["fingerprint"] != j["fingerprint"]:
-                raise HubError(i18n.msg("vinylmind.key_changed", got=info["fingerprint"], want=j["fingerprint"]),
-                               code="key_changed")
+            if reconnect and j.get("status") != "key_changed" and _key_now(info, j) != j["fingerprint"]:
+                raise HubError(i18n.msg("vinylmind.key_changed", got=_key_now(info, j) or info["fingerprint"],
+                                        want=j["fingerprint"]), code="key_changed")
+            # a new key is never weaker than the one it replaces
+            if not info["alg"] or (reconnect and j.get("status") != "key_changed" and _alg(j) == MLDSA87
+                                   and info["alg"] != MLDSA87):
+                raise _unsupported()
             if not info["connect_url"]:
                 raise HubError(i18n.msg("vinylmind.no_accounts"), code="no_accounts")
             if not accepts_client(info["clients"]):
                 raise HubError(i18n.msg("vinylmind.err_client_not_accepted"), code="client_not_accepted")
             account = AccountClient(info["connect_url"], timeout=self.client_options.get("timeout", TIMEOUT_S))
             self.connect_cancel()
-            key = StationKey.generate()
-            key.save(key_file(self.state_dir, info["fingerprint"], pending=True))
+            key = StationKey.generate(info["alg"])
+            key.save(key_file(self.state_dir, info["fingerprint"], key.alg, pending=True))
             hub = {"url": url, "public_key": info["public_key"], "fingerprint": info["fingerprint"],
                    "name": info["name"], "info": info}
             flow = _Flow(kind, hub, account, key, reconnect)
@@ -1464,7 +1703,7 @@ class VinylMind:
             try:
                 d = account.device(key.fingerprint)
             except HubError:
-                StationKey.delete(key_file(self.state_dir, info["fingerprint"], pending=True))
+                StationKey.delete(key_file(self.state_dir, info["fingerprint"], key.alg, pending=True))
                 raise
             flow.device_code, flow.user_code = d["device_code"], d["user_code"]
             flow.verification_uri = d["verification_uri"]
@@ -1482,7 +1721,7 @@ class VinylMind:
             f.cancelled.set()
             f.wipe()
             if f.status not in ("done",):
-                StationKey.delete(key_file(self.state_dir, f.hub["fingerprint"], pending=True))
+                StationKey.delete(key_file(self.state_dir, f.hub["fingerprint"], f.key.alg, pending=True))
             self.flow = None
         return self.status()
 
@@ -1496,7 +1735,7 @@ class VinylMind:
         f.status, f.error = "failed", message
         f.cancelled.set()
         f.wipe()
-        StationKey.delete(key_file(self.state_dir, f.hub["fingerprint"], pending=True))
+        StationKey.delete(key_file(self.state_dir, f.hub["fingerprint"], f.key.alg, pending=True))
         log.info("Vinyl-Mind: sign-in ended without joining: %s", i18n.render(message, "en"))
 
     def connect_callback(self, code: str | None, state: str | None, error: str | None) -> tuple[bool, dict]:
@@ -1559,9 +1798,11 @@ class VinylMind:
     def _finish(self, f: _Flow, grant: dict) -> tuple[bool, dict]:
         """After the token response: the hub it names must be the configured one with the accepted key; then join with
         the invitation and the binding. `server_url` is compared as a string with the configured hub's canonical form
-        (docs/connect.md): the account service returns exactly that form, so anything else is another server."""
+        (docs/connect.md): the account service returns exactly that form, so anything else is another server. It
+        names the hub by its Ed25519 key, which vouches for the ML-DSA-87 key (`_vouched`)."""
         f.device_code = None
-        if grant["server_url"] != f.hub["url"] or grant["server_fingerprint"] != f.hub["fingerprint"]:
+        named = grant["server_fingerprint"]
+        if grant["server_url"] != f.hub["url"] or named not in _vouched(f.hub["info"]):
             self._fail_flow(f, i18n.msg("vinylmind.connect_other_server"))
             return False, f.error
         try:
@@ -1569,9 +1810,9 @@ class VinylMind:
         except HubError as e:
             self._fail_flow(f, e.message)
             return False, e.message
-        if info["fingerprint"] != grant["server_fingerprint"]:
-            self._fail_flow(f, i18n.msg("vinylmind.key_changed", got=info["fingerprint"],
-                                        want=grant["server_fingerprint"]))
+        # the station's new key was made for one key of the hub: that one has to be there still
+        if info["alg"] != f.key.alg or info["fingerprint"] != f.hub["fingerprint"] or named not in _vouched(info):
+            self._fail_flow(f, i18n.msg("vinylmind.key_changed", got=info["fingerprint"], want=f.hub["fingerprint"]))
             return False, f.error
         f.hub["info"] = info
         f.grant = {"invitation": grant["invitation"], "binding": grant.get("binding")}
@@ -1586,8 +1827,8 @@ class VinylMind:
             return True, i18n.msg("vinylmind.connect_later_recording")
         info = f.hub["info"]
         try:
-            r = self._client(f.hub["url"], f.key, info["fingerprint"]).join(f.grant["invitation"],
-                                                                            f.grant.get("binding"))
+            r = self._client(f.hub["url"], f.key, info["fingerprint"]).join(
+                f.grant["invitation"], f.grant.get("binding"), with_alg=info["lists_keys"])
         except HubError as e:
             if e.code in ("join_limit", "rate_limited", "unreachable", "recording") or (e.status or 0) >= 500:
                 f.status = "retry"
@@ -1597,10 +1838,11 @@ class VinylMind:
             self._fail_flow(f, e.message)
             return False, e.message
         old = self.joined()
-        old_key = self._key(old) if old and f.reconnect else None
-        if old_key and old.get("status") in ("active", "pending"):
+        if old and f.reconnect and old.get("status") in ("active", "pending"):
             try:                                         # best effort: the account service disconnects it anyway
-                self._client(old["url"], old_key, old["fingerprint"]).leave()
+                was, old_key = self._signing(old)
+                if old_key:
+                    self._client(was["url"], old_key, was["fingerprint"]).leave()
             except HubError:
                 pass
         self._joined(f.hub["url"], info, f.key, r["status"], via="account", site=f.account.host)
@@ -1624,11 +1866,11 @@ class VinylMind:
             if not j or j.get("status") != "pending" or time.time() - self.last_refresh < REFRESH_MIN_S:
                 return self.status()
             self.last_refresh = time.time()
-            key = self._key(j)
-            if not key:
-                self._set_join(status="key_lost")
-                return self.status()
             try:
+                j, key = self._signing(j)
+                if not key:
+                    self._set_join(status="key_lost")
+                    return self.status()
                 me = self._client(j["url"], key, j["fingerprint"]).me()
             except HubError as e:
                 self._note_error(e, j)
@@ -1649,10 +1891,11 @@ class VinylMind:
                 return self.status()
             if self.busy():
                 raise HubError(i18n.msg("vinylmind.recording"), code="recording")
-            key = self._key(j)
-            if key and j.get("status") in ("active", "pending"):
+            if j.get("status") in ("active", "pending"):
                 try:
-                    self._client(j["url"], key, j["fingerprint"]).leave()
+                    j, key = self._signing(j)
+                    if key:
+                        self._client(j["url"], key, j["fingerprint"]).leave()
                 except HubError as e:
                     if e.code in DISCONNECTED:           # the operator was first: forget it here all the same
                         self._disconnected(j, e.code)
@@ -1667,9 +1910,11 @@ class VinylMind:
         """Drop the station's key and its Vinyl-Mind state for the hub of `j`. With `keep_models`, only the connection
         goes: the checked models and an adopted one stay, marked with the hub's key so that joining another hub drops
         them."""
+        for k in (j, self.joined()):                     # `j` may be older than a change of key that began since
+            if k:
+                self._delete_keys(k)
         for s in (S_JOIN, S_SENT) if keep_models else (S_JOIN, S_SENT, S_MODEL):
             self._put(s, None)
-        StationKey.delete(key_file(self.state_dir, j["fingerprint"]))
         if keep_models:
             m = self._get(S_MODEL)
             if isinstance(m, dict):
@@ -1740,7 +1985,7 @@ class VinylMind:
                 raise HubError(i18n.msg("vinylmind.package_type"))
             if j and j.get("server_key"):
                 try:
-                    pkg = verify_jws(token, unb64u(j["server_key"]), j["fingerprint"])
+                    pkg = verify_jws(token, unb64u(j["server_key"]), j["fingerprint"], _alg(j))
                     signature = "verified"
                 except HubError:
                     pkg = None
@@ -1840,9 +2085,9 @@ class VinylMind:
             try:
                 info = self._client(j["url"]).server_info()
                 self.skew_s = info["skew_s"]
-                if info["fingerprint"] != j["fingerprint"]:
+                if _key_now(info, j) != j["fingerprint"]:
                     self._set_join(status="key_changed")
-                    e.message = i18n.msg("vinylmind.server_key_changed", got=info["fingerprint"])
+                    e.message = i18n.msg("vinylmind.server_key_changed", got=_key_now(info, j) or info["fingerprint"])
                 elif e.code == "stale" and info["skew_s"] is not None:
                     e.message = i18n.msg("vinylmind.err_clock", s=abs(info["skew_s"]))
             except HubError:
@@ -1864,13 +2109,13 @@ class VinylMind:
             now = time.time()
             if not force and now < self.next_attempt:
                 return {"skipped": "backoff"}
-            key = self._key(j)
-            if key is None:
-                # the key file is gone or replaced (restored backup, deleted by hand): no longer the joined station
-                self._set_join(status="key_lost")
-                return {"skipped": "not_joined"}
             self.last_attempt, out = now, {}
             try:
+                j, key = self._signing(j)
+                if key is None:
+                    # the key file is gone or replaced (restored backup, deleted by hand): no longer the joined station
+                    self._set_join(status="key_lost")
+                    return {"skipped": "not_joined"}
                 client = self._client(j["url"], key, j["fingerprint"])
                 if j.get("status") != "active":
                     if not force and now - (j.get("checked_at") or 0) < STATUS_POLL_S:
@@ -1878,14 +2123,19 @@ class VinylMind:
                     j = self._set_join(status=client.me()["status"], checked_at=now)
                     if j["status"] != "active":
                         return {"status": j["status"]}
-                if force or now - ((j.get("server") or {}).get("checked_at") or 0) >= SERVER_REFRESH_S:
+                facts = j.get("server") or {}
+                if force or "algs" not in facts or now - (facts.get("checked_at") or 0) >= SERVER_REFRESH_S:
                     info = client.server_info()
                     self.skew_s = info["skew_s"]
-                    if info["fingerprint"] != j["fingerprint"]:
+                    if _key_now(info, j) != j["fingerprint"]:
                         j = self._set_join(status="key_changed")
-                        raise HubError(i18n.msg("vinylmind.server_key_changed", got=info["fingerprint"]),
-                                       code="key_changed")
+                        raise HubError(i18n.msg("vinylmind.server_key_changed",
+                                                got=_key_now(info, j) or info["fingerprint"]), code="key_changed")
                     j = self._set_join(server=self._server_facts(info))
+                    before = j["station"]
+                    j = self._start_move(j, info)
+                    if j["station"] != before:
+                        client = self._client(j["url"], self._key(j), j["fingerprint"])
                 if j.get("client_rejected") == __version__:
                     if not accepts_client((j.get("server") or {}).get("clients")):
                         return {"skipped": "client_not_accepted"}
@@ -2006,7 +2256,7 @@ class VinylMind:
         that withdraws and rolls back cannot put an old model back into use."""
         if entry.get("status") not in ("published", "candidate") or not entry.get("jws"):
             raise HubError(i18n.msg("vinylmind.model_invalid", error="entry"), code="model_rejected")
-        payload = verify_jws(entry["jws"], unb64u(j["server_key"]), j["fingerprint"])   # before anything else
+        payload = verify_jws(entry["jws"], unb64u(j["server_key"]), j["fingerprint"], _alg(j))  # before anything else
         errs = validate_model(payload, self.feature_version)
         if errs:
             raise HubError(i18n.msg("vinylmind.model_invalid", error=errs[0]), code="model_rejected")
@@ -2107,7 +2357,7 @@ class VinylMind:
 # HubErrors that describe a conflict with the station's state (HTTP 409); other local ones are invalid input (422),
 # and failures of the hub, the account service or the connection are 502
 _CONFLICT = ("recording", "leave_first", "key_changed", "no_server", "not_joined", "switches_off", "nothing",
-             "already_joined", "confirm_fingerprint", "no_accounts", "not_local")
+             "already_joined", "confirm_fingerprint", "no_accounts", "not_local", "signature_unsupported")
 
 _CALLBACK_PAGE = """<!doctype html>
 <html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

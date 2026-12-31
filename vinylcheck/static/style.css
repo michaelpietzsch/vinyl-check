@@ -421,7 +421,8 @@ canvas.ap-sg { display: block; width: 100%; height: 170px; border-radius: 4px; }
 .vm-url { display: flex; gap: .5rem; align-items: center; }
 .vm-url input { flex: 1 1 auto; min-width: 0; }
 .vm-url button { flex: 0 0 auto; }
-.vm-fp { font-size: .9rem; color: var(--ink); max-width: 25rem; line-height: 1.6; word-spacing: .15em; }
+.vm-fp { font-size: .9rem; color: var(--ink); max-width: 25rem; line-height: 1.6; word-spacing: .15em;
+  overflow-wrap: anywhere; }
 .vm-join { max-width: 460px; display: grid; gap: .45rem; margin-top: .4rem; }
 .vm-join label:not(.check) { font-weight: 600; font-size: .9rem; }
 .vm-join .row { margin-top: 0; }

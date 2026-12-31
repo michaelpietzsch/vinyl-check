@@ -1,9 +1,11 @@
 """End to end against the real Vinyl-Mind hub: joining with a code and by signing in (both flows), contributing, a
-global model built, signed and published by the hub, checked and reported by the station, leaving.
+global model built, signed and published by the hub, checked and reported by the station, leaving; and the change
+from Ed25519 to ML-DSA-87.
 
 Runs only when VINYL_MIND_BIN names a built hub binary (from the Vinyl-Mind repository:
 `go build -o /some/dir/vinyl-mind ./cmd/vinyl-mind`), so the default test run and CI need no Go. VINYL_CHECK_SKIP_HUB=1
-skips it even then. The hub runs on 127.0.0.1 with a data directory of its own; the account service is the fake of
+skips it even then. VINYL_MIND_BIN_OLD may name a hub from before version 0.2 as well: a station then joins that one
+and stays with it over its update. The hub runs on 127.0.0.1 with a data directory of its own; the account service is the fake of
 test_vinylmind.py, served over HTTPS (the hub accepts only an https connect_url) with a throwaway certificate that
 only this test trusts (SSL_CERT_FILE). Invitations come from the hub's command line, as an account service's pool
 would get them."""
@@ -26,10 +28,10 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi.testclient import TestClient
 
-from test_vinylmind import FEATURES, LOCAL, FakeAccount, _app, _seed, _set_server
-from vinylcheck import vinylmind
+from test_vinylmind import FEATURES, LOCAL, FakeAccount, _app, _key_dir, _seed, _set_server
+from vinylcheck import signatures, vinylmind
 
-BIN = os.environ.get("VINYL_MIND_BIN", "")
+BIN, OLD_BIN = os.environ.get("VINYL_MIND_BIN", ""), os.environ.get("VINYL_MIND_BIN_OLD", "")
 pytestmark = pytest.mark.skipif(not BIN or not os.access(BIN, os.X_OK) or os.environ.get("VINYL_CHECK_SKIP_HUB") == "1",
                                 reason="VINYL_MIND_BIN does not name a Vinyl-Mind hub binary")
 
@@ -100,7 +102,7 @@ class _TLSServer:
 class RealHub:
     """A running `vinyl-mind serve`, its command line, and what FakeAccount needs of a hub."""
 
-    def __init__(self, d: Path, connect_url: str, binding_key: str):
+    def __init__(self, d: Path, connect_url: str, binding_key: str, binary: str = BIN):
         self.dir, self.port = d, _free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         (d / "data").mkdir(parents=True)
@@ -133,8 +135,12 @@ connect_url = "{connect_url}"
 binding_keys = ["{binding_key}"]
 """)
         self.env = dict(os.environ, VINYL_MIND_DATA_DIR=str(d / "data"), VINYL_MIND_CONFIG=str(d / "config.toml"))
-        self.proc = subprocess.Popen([BIN, "serve"], env=self.env, stdout=subprocess.DEVNULL,
-                                     stderr=open(d / "hub.log", "wb"))
+        self.start(binary)
+
+    def start(self, binary: str):
+        self.bin = binary
+        with open(self.dir / "hub.log", "ab") as log:
+            self.proc = subprocess.Popen([binary, "serve"], env=self.env, stdout=subprocess.DEVNULL, stderr=log)
         deadline = time.monotonic() + 30
         while True:
             try:
@@ -143,12 +149,20 @@ binding_keys = ["{binding_key}"]
                         break
             except OSError:
                 pass
-            assert self.proc.poll() is None and time.monotonic() < deadline, (d / "hub.log").read_text()
+            assert self.proc.poll() is None and time.monotonic() < deadline, (self.dir / "hub.log").read_text()
             time.sleep(0.1)
-        self.fp = self.cli("fingerprint").strip()
+        first, *more = self.cli("fingerprint").splitlines()              # a hub before 0.2 prints one line
+        self.fps = {"EdDSA": first} | dict(line.split(" ", 1) for line in more)
+        self.alg = "ML-DSA-87" if "ML-DSA-87" in self.fps and signatures.available("ML-DSA-87") else "EdDSA"
+        self.fp = self.fps[self.alg]
+
+    def setting(self, table: str, line: str):
+        """Add a table with one setting to the configuration; `start` reads it."""
+        with open(self.dir / "config.toml", "a") as f:
+            f.write(f"\n[{table}]\n{line}\n")
 
     def cli(self, *args) -> str:
-        r = subprocess.run([BIN, *args], env=self.env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([self.bin, *args], env=self.env, capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, r.stderr
         return r.stdout
 
@@ -168,11 +182,14 @@ binding_keys = ["{binding_key}"]
             self.proc.kill()
 
 
-@pytest.fixture()
-def real(tmp_path, monkeypatch):
+@pytest.fixture(params=["ML-DSA-87", "EdDSA"])
+def real(tmp_path, monkeypatch, request):
+    """The hub and an account service, which signs its bindings with a key of either algorithm."""
+    if not signatures.available(request.param):
+        pytest.skip(f"no {request.param} on this computer")
     ca, cert, key = _certificates(tmp_path)
     monkeypatch.setenv("SSL_CERT_FILE", str(ca))                 # trusted in this test only
-    account = FakeAccount(type("NotYet", (), {"url": "", "fp": ""})(), invite=lambda bound=False: (0, ""))
+    account = FakeAccount(type("NotYet", (), {"url": "", "alg": request.param})(), invite=lambda bound=False: (0, ""))
     tls = _TLSServer(account.app, cert, key)
     account.url = f"https://127.0.0.1:{tls.port}"
     tls.start()
@@ -219,6 +236,7 @@ def test_station_against_the_real_hub(tmp_path, real):
         r = c.post("/api/vinylmind/sync")
         assert r.status_code == 200, r.text
         assert r.json()["result"]["contributions"]["sent"] == 2
+        hub.cli("trust", station_a, "1")                          # the reference without which a hub combines nothing
         out = hub.cli("combine")
         assert "new candidate" in out, out
         r = c.post("/api/vinylmind/sync").json()
@@ -278,7 +296,7 @@ def test_sign_in_refused_by_the_real_hub(tmp_path, real, case):
     if case == "no_binding":
         account.omit_binding = True
     elif case == "other_station":
-        account.bind_station = vinylmind.StationKey.generate().fingerprint
+        account.bind_station = vinylmind.StationKey.generate(hub.alg).fingerprint
     else:
         account.server_fp = "SHA256:" + "A" * 43
     with TestClient(app, **LOCAL) as c:
@@ -294,7 +312,123 @@ def test_sign_in_refused_by_the_real_hub(tmp_path, real, case):
     if case == "other_station":
         # the refused join did not use up the code: the station it is bound to can still join with it
         grant = account.issued[-1]
-        key = vinylmind.StationKey.generate()
+        key = vinylmind.StationKey.generate(hub.alg)
         good = account.binding(grant["invitation_id"], key.fingerprint)
         joined = vinylmind.Client(hub.url, key, hub.fp).join(grant["invitation"], good)
         assert joined["status"] == "active"
+
+
+def _joined(c, hub) -> dict:
+    info = _set_server(c, hub)
+    r = c.post("/api/vinylmind/join", json={"invitation": hub.invite()[1], "fingerprint": info["fingerprint"]})
+    assert r.status_code == 200 and r.json()["state"] == "active", r.text
+    assert r.json()["joined"]["alg"] == hub.alg
+    c.put("/api/vinylmind", json={"contribute": True, "use_model": True})
+    r = c.post("/api/vinylmind/sync")
+    assert r.status_code == 200 and r.json()["result"]["contributions"]["sent"] == 2, r.text
+    hub.cli("trust", r.json()["status"]["station_fingerprint"], "1")
+    return r.json()["status"]
+
+
+def _moved(c, hub, before: dict) -> dict:
+    """The next round of a station with an Ed25519 key: the same station with a new key, and nothing sent again."""
+    r = c.post("/api/vinylmind/sync")
+    assert r.status_code == 200, r.text
+    st = r.json()["status"]
+    assert r.json()["result"]["contributions"] == {"sent": 0, "withdrawn": 0, "waiting": False}
+    assert st["state"] == "active" and st["joined"]["alg"] == "ML-DSA-87" and st["last_error"] is None
+    assert st["joined"]["fingerprint"] == hub.fps["ML-DSA-87"]
+    assert {k["alg"]: k["fingerprint"] for k in st["joined"]["fingerprints"]} == hub.fps
+    [s] = hub.stations()
+    assert s["fingerprint"] == before["station_fingerprint"] and s["key_fingerprint"] == st["station_fingerprint"]
+    assert s["alg"] == "ML-DSA-87" and s["profiles"] == 2 and s["status"] == "active"
+    assert [f.name.split(".", 1)[1] for f in _key_dir(c.app_).iterdir()] == ["mldsa.key"]
+    return st
+
+
+def _goes_on(c, hub):
+    """Everything after the change is signed with the new keys: a model, a report, a withdrawal, leaving."""
+    assert "new candidate" in hub.cli("combine")
+    r = c.post("/api/vinylmind/sync").json()
+    assert r["result"]["model"] == "new" and r["status"]["model"]["status"] == "candidate"
+    hub.cli("publish", str(r["status"]["model"]["version"]))
+    assert c.post("/api/vinylmind/sync").json()["status"]["model"]["status"] == "published"
+    hub.cli("withdraw", str(r["status"]["model"]["version"]), "-reason", "test")
+    assert c.post("/api/vinylmind/sync").json()["status"]["prior"] is None
+    assert c.post("/api/vinylmind/leave").json()["state"] == "not_joined"
+    assert hub.stations() == []
+
+
+@pytest.mark.parametrize("real", ["ML-DSA-87"], indirect=True)
+def test_station_without_mldsa_gets_it(tmp_path, real, monkeypatch):
+    """A station joins with Ed25519, because its installation has nothing else, and moves once it has."""
+    hub, _ = real
+    app = _station(tmp_path, "late", 1)
+    with TestClient(app, **LOCAL) as c:
+        c.app_ = app
+        monkeypatch.setattr(signatures, "available", lambda alg: alg == "EdDSA")
+        monkeypatch.setattr(hub, "alg", "EdDSA")
+        monkeypatch.setattr(hub, "fp", hub.fps["EdDSA"])
+        before = _joined(c, hub)
+        assert before["signature_note"]
+        # the operator admits only stations with the new keys: this one stays
+        hub.stop()
+        hub.setting("signatures", 'ed25519 = "existing"')
+        hub.start(BIN)
+        assert c.post("/api/vinylmind/sync").status_code == 200
+        monkeypatch.undo()
+        _moved(c, hub, before)
+        _goes_on(c, hub)
+
+
+@pytest.mark.parametrize("mode", ["existing", "off"])
+def test_sign_in_while_ed25519_ends(tmp_path, real, mode):
+    """An account service with a key of either algorithm, and a hub that admits no Ed25519 stations any more."""
+    hub, account = real
+    hub.stop()
+    hub.setting("signatures", f'ed25519 = "{mode}"')
+    hub.start(BIN)
+    app = _station(tmp_path, mode, 1)
+    with TestClient(app, **LOCAL) as c:
+        _set_server(c, hub)
+        r = c.post("/api/vinylmind/connect", json={"flow": "browser"}).json()
+        page = c.get(account.browse(r["url"]))
+        assert page.status_code == 200, page.text
+        st = c.get("/api/vinylmind").json()
+        assert st["state"] == "active" and st["joined"]["alg"] == "ML-DSA-87"
+        assert account.issued[-1]["server_fingerprint"] == hub.fps["EdDSA"]
+        c.put("/api/vinylmind", json={"contribute": True})
+        assert c.post("/api/vinylmind/sync").json()["result"]["contributions"]["sent"] == 2
+        assert {s["alg"] for s in hub.stations()} == {"ML-DSA-87"}
+
+
+@pytest.mark.skipif(not OLD_BIN, reason="VINYL_MIND_BIN_OLD does not name a hub from before version 0.2")
+def test_update_of_the_real_hub(tmp_path):
+    """The station joins a hub that knows only Ed25519 and uses its model; the hub is updated on the same data."""
+    if not signatures.available("ML-DSA-87"):
+        pytest.skip("no ML-DSA-87 on this computer")
+    hub = RealHub(tmp_path / "hub", "https://127.0.0.1/connect/", vinylmind.b64u(
+        signatures.PrivateKey.generate("EdDSA").public_raw), OLD_BIN)
+    try:
+        assert hub.alg == "EdDSA"
+        app = _station(tmp_path, "update", 1)
+        with TestClient(app, **LOCAL) as c:
+            c.app_ = app
+            before = _joined(c, hub)
+            hub.cli("combine")
+            version = c.post("/api/vinylmind/sync").json()["status"]["model"]["version"]
+            hub.cli("publish", str(version))
+            before = c.post("/api/vinylmind/sync").json()["status"]
+            assert before["model"]["status"] == "published" and before["signature_note"] is None
+            old = hub.fps["EdDSA"]
+            hub.stop()
+            hub.start(BIN)
+            assert hub.fps["EdDSA"] == old and hub.alg == "ML-DSA-87"
+            st = _moved(c, hub, before)
+            # the model from before the update, signed anew by the hub, is the same one here
+            assert st["model"] == before["model"] and st["prior"] == before["prior"]
+            hub.cli("withdraw", str(version), "-reason", "test")
+            assert c.post("/api/vinylmind/sync").json()["status"]["prior"] is None
+            assert c.post("/api/vinylmind/leave").json()["state"] == "not_joined"
+    finally:
+        hub.stop()

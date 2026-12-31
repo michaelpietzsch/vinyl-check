@@ -2383,16 +2383,22 @@ async function vmCheckServer() {
   vm.serverUrl = vm.server.url;
   return vm.server;
 }
+// The server's keys with their algorithms, the one in use first. The engine lists only keys that it checked against
+// each other, so one matching fingerprint is enough.
+const vmKeys = (list) => list.map((k) =>
+  `<div class="vm-key"><span class="vm-fp mono">${esc(k.fingerprint)}</span> <span class="hint">${esc(k.alg === "EdDSA" ? "Ed25519" : k.alg)}</span></div>`).join("");
 function vmServerCard(info) {
   if (!info) return "";
   const warn = [
+    info.signature_note ? esc(info.signature_note) : "",
     info.skew_warning ? T("vinylmind.clock_warning", { s: Math.abs(info.skew_s) }) : "",
     info.client_accepted ? "" : T("vinylmind.client_not_accepted", { client: esc(info.client) }),
     info.feature_supported ? "" : T("vinylmind.feature_unsupported_server"),
   ].filter(Boolean);
   return `<div class="vm-card">
       <div><b>${esc(info.name || info.url)}</b> <span class="hint mono">${esc(info.url)}</span></div>
-      <div class="sfield"><label>${T("vinylmind.server_key")}</label><div class="vm-fp mono">${esc(info.fingerprint)}</div></div>
+      <div class="sfield"><label>${T("vinylmind.server_key")}</label>${vmKeys(info.fingerprints)}
+        ${info.fingerprints.length > 1 ? `<div class="help">${T("vinylmind.server_keys_hint")}</div>` : ""}</div>
       ${warn.map((w) => `<p class="warnbox">${w}</p>`).join("")}
     </div>`;
 }
@@ -2445,6 +2451,7 @@ function renderVinylMind(s) {
     joined && s.feature_supported === false ? T("vinylmind.feature_unsupported", { version: esc(s.feature_version) }) : "",
     joined && s.detector_supported === false ? T("vinylmind.detector_unsupported", { version: esc(s.detector_version) }) : "",
     joined && s.unreachable ? T("vinylmind.unreachable_note") : "",
+    joined && s.signature_note ? esc(s.signature_note) : "",
     s.skew_warning ? T("vinylmind.clock_warning", { s: Math.abs(s.skew_s) }) : "",
     s.state === "key_changed" ? T("vinylmind.key_changed_note") : "",
     s.state === "revoked" ? T("vinylmind.revoked_note") : "",
@@ -2493,7 +2500,7 @@ function renderVinylMind(s) {
       <div class="err" id="vm-url-err" role="alert"></div></div>
     <table class="kv"><tbody>
       ${row(T("vinylmind.status"), `<span class="st ${stCls}">${T(`vinylmind.state_${s.state}`)}</span>${s.joined?.name ? ` <span class="hint">${esc(s.joined.name)}</span>` : ""}${s.joined?.via === "account" && s.joined.site ? ` <span class="hint">${T("vinylmind.via_account", { site: esc(s.joined.site) })}</span>` : ""}`)}
-      ${s.joined ? row(T("vinylmind.server_key"), `<span class="vm-fp mono">${esc(s.joined.fingerprint)}</span>`) : ""}
+      ${s.joined ? row(T("vinylmind.server_key"), vmKeys(s.joined.fingerprints)) : ""}
       ${s.station_fingerprint ? row(T("vinylmind.station_key"), `<span class="vm-fp mono">${esc(s.station_fingerprint)}</span>`) : ""}
       ${joined ? row(T("vinylmind.last_contribution"), s.last_contribution ? T("vinylmind.last_contribution_value", { date: dateStr(s.last_contribution.at), n: s.last_contribution.profiles }) : T("vinylmind.never")) : ""}
       ${joined ? row(T("vinylmind.model"), model) : ""}

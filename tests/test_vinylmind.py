@@ -3,7 +3,9 @@
 The fake hub and the fake account service below implement the specification on their own (spec/signing.md,
 docs/api.md, docs/connect.md of the Vinyl-Mind repository), without the station's helpers, so a mistake in the
 station's signed message, its encodings or its documents shows up as a refused request instead of agreeing with
-itself. Every document the fake hub receives is validated against the hub's JSON schemas (a copy in
+itself. (Only the bare ML-DSA operation is the station's, signatures.py: not every `cryptography` has it, and
+test_signatures.py checks it against the hub's vectors.) Most tests run twice, against a hub from before version 0.2,
+which knows Ed25519 alone, and against one with ML-DSA-87. Every document the fake hub receives is validated against the hub's JSON schemas (a copy in
 tests/vinyl_mind_spec). Both run as real HTTP servers on 127.0.0.1, the only place plain HTTP is allowed. The test
 against the real hub is in test_vinylmind_hub.py."""
 
@@ -31,7 +33,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.testclient import TestClient
 
-from vinylcheck import detect, learning, network, vinylmind
+from vinylcheck import detect, learning, network, signatures, vinylmind
 from vinylcheck.config import Config
 from vinylcheck.web import create_app
 
@@ -55,6 +57,32 @@ def _unb64u(s: str) -> bytes:
 
 def _raw(pub) -> bytes:
     return pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+class _Ed:
+    """An Ed25519 key, from `cryptography` alone."""
+    alg = "EdDSA"
+
+    def __init__(self):
+        self._key = Ed25519PrivateKey.generate()
+        self.public_raw = _raw(self._key.public_key())
+
+    def sign(self, message: bytes) -> bytes:
+        return self._key.sign(message)
+
+
+def _ml() -> signatures.PrivateKey:
+    return signatures.PrivateKey.generate("ML-DSA-87")
+
+
+def _verifies(alg: str, public: bytes, signature: bytes, message: bytes) -> bool:
+    if alg != "EdDSA":
+        return signatures.verify(alg, public, signature, message)
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(signature, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
 
 
 def _fp(raw: bytes) -> str:
@@ -96,13 +124,16 @@ def _schema_errors(name: str, doc, feature_version: int = 1) -> list[str]:
 
 class FakeHub:
     """Join with invitation (also bound ones with a binding, docs/connect.md) or approval, signed requests with
-    replay protection and the client header, contributions, signed models with ETag, check reports, leave."""
+    replay protection and the client header, contributions, signed models with ETag, check reports, leave. `mldsa`:
+    with an ML-DSA-87 key next to the Ed25519 one, `keys` in GET /v1/server and PUT /v1/me/key (version 0.2)."""
 
     def __init__(self, *, join_mode="invitation", feature_versions=(1,), clients=(), detector_versions=(),
-                 connect_url=None):
-        self.key = Ed25519PrivateKey.generate()
-        self.pub = _raw(self.key.public_key())
-        self.fp = _fp(self.pub)
+                 connect_url=None, mldsa=False):
+        self.new_keys(mldsa)
+        self.ed25519 = "on"                     # "existing": no new stations with it; "off": none at all
+        self.lose_answers = False               # handle every request, and answer 504 all the same
+        self.max_header = 1 << 20               # a proxy in front that refuses longer signature headers with 431
+        self.moves: list = []                   # (old, new) fingerprint of every station that changed its key
         self.join_mode, self.feature_versions = join_mode, list(feature_versions)
         self.clients, self.detector_versions, self.connect_url = list(clients), list(detector_versions), connect_url
         self.binding_keys: dict = {}            # account service key fingerprint → raw public key
@@ -118,6 +149,23 @@ class FakeHub:
         self.time_offset = 0
         self.app = self._build()
         self.url = ""
+
+    def new_keys(self, mldsa: bool) -> None:
+        ed = _Ed()
+        self.keys = {"EdDSA": ed} | ({"ML-DSA-87": _ml()} if mldsa else {})
+        self.fps = {alg: _fp(k.public_raw) for alg, k in self.keys.items()}
+        self.succession = _jws(ed, {"alg": "EdDSA", "typ": "vinyl-mind-succession+json", "kid": self.fps["EdDSA"]},
+                               {"spec": "vinyl-mind/succession", "from": self.fps["EdDSA"],
+                                "to": self.fps["ML-DSA-87"], "alg": "ML-DSA-87"}) if mldsa else None
+
+    @property
+    def alg(self) -> str:
+        """The algorithm a new station takes here."""
+        return "ML-DSA-87" if "ML-DSA-87" in self.keys else "EdDSA"
+
+    @property
+    def fp(self) -> str:
+        return self.fps[self.alg]
 
     def invite(self, bound: bool = False, uses: int = 1) -> tuple[int, str]:
         iid, code = len(self.invitations) + 1, _b64u(secrets.token_bytes(16))
@@ -136,7 +184,7 @@ class FakeHub:
             return self.error(403, "client_not_accepted")
         return None
 
-    def _verify(self, request: Request, body: bytes, join_key: bytes | None = None):
+    def _verify(self, request: Request, body: bytes, join_key: tuple[str, bytes] | None = None):
         """The station's fingerprint after checking the signature (spec/signing.md), or an error response."""
         h = request.headers
         names = ("vinyl-mind-key", "vinyl-mind-timestamp", "vinyl-mind-nonce", "vinyl-mind-signature")
@@ -149,21 +197,20 @@ class FakeHub:
         if abs(time.time() + self.time_offset - int(ts)) > 300:
             return self.error(401, "stale")
         if join_key is not None:
-            pub = join_key
+            alg, pub = join_key
         else:
             st = self.stations.get(kfp)
             if st is None:
                 return self.error(401, "unknown_key")
-            pub = st["public"]
+            alg, pub = st["alg"], st["public"]
         if _fp(pub) != kfp:
             return self.error(401, "bad_signature")
         target = request.scope["raw_path"].decode() + (
             "?" + request.scope["query_string"].decode() if request.scope["query_string"] else "")
-        message = "\n".join(("vinyl-mind-request-v1", self.fp, request.method, target, hashlib.sha256(body).hexdigest(),
+        prefix = {"EdDSA": "vinyl-mind-request-v1", "ML-DSA-87": "vinyl-mind-request-v2"}[alg]
+        message = "\n".join((prefix, self.fps[alg], request.method, target, hashlib.sha256(body).hexdigest(),
                              ts, nonce, kfp)).encode()
-        try:
-            Ed25519PublicKey.from_public_bytes(pub).verify(_unb64u(h["vinyl-mind-signature"]), message)
-        except (InvalidSignature, ValueError):
+        if not _verifies(alg, pub, _unb64u(h["vinyl-mind-signature"]), message):
             return self.error(401, "bad_signature")
         if (kfp, nonce) in self.nonces:
             return self.error(401, "replayed")
@@ -177,6 +224,8 @@ class FakeHub:
         st = self.stations[kfp]
         if st["status"] == "revoked":
             return self.error(403, "revoked")
+        if st["alg"] == "EdDSA" and self.ed25519 == "off":
+            return self.error(403, "signature_retired")
         if st["status"] == "pending" and not allow_pending:
             return self.error(403, "pending")
         if not allow_pending:
@@ -194,14 +243,12 @@ class FakeHub:
             header, payload = _strict(_unb64u(parts[0])), _strict(_unb64u(parts[1]))
         except (ValueError, AssertionError):
             return "json"
-        if header != {"alg": "EdDSA", "typ": "vinyl-mind-binding+json", "kid": header.get("kid")}:
-            return "header"
-        if header["kid"] not in self.binding_keys:
+        if header.get("kid") not in self.binding_keys:
             return "kid"
-        try:
-            Ed25519PublicKey.from_public_bytes(self.binding_keys[header["kid"]]).verify(
-                _unb64u(parts[2]), f"{parts[0]}.{parts[1]}".encode())
-        except (InvalidSignature, ValueError):
+        alg, public = self.binding_keys[header["kid"]]
+        if header != {"alg": alg, "typ": "vinyl-mind-binding+json", "kid": header["kid"]}:
+            return "header"
+        if len(binding) > 8192 or not _verifies(alg, public, _unb64u(parts[2]), f"{parts[0]}.{parts[1]}".encode()):
             return "signature"
         if set(payload) != {"v", "invitation_id", "station", "account", "iat", "exp"} or payload["v"] != 1:
             return "payload"
@@ -224,16 +271,23 @@ class FakeHub:
                 "kinds": {k: {"coef": c, "spread": [0.1] * len(c), "profiles": 3, "stations": 2, "examples": 900.0}
                           for k, c in coefs.items()}}
 
-    def publish(self, coefs: dict, status: str = "published", *, key=None, tamper: str | None = None,
-                **payload_kw) -> int:
+    def publish(self, coefs: dict, status: str = "published", *, tamper: str | None = None, **payload_kw) -> int:
         version = max(self.models, default=0) + 1
         p = self.payload(coefs, version, **payload_kw)
         if payload_kw.get("feature_version", 1) == 1 and not tamper:
             assert not _schema_errors("global-model", p), _schema_errors("global-model", p)
-        k = key or self.key
-        header = {"alg": "EdDSA", "typ": "vinyl-mind-model+json", "kid": _fp(_raw(k.public_key()))}
+        tokens = {alg: self._sign_model(k, p if payload_kw.get("server") else p | {"server": self.fps[alg]}, tamper)
+                  for alg, k in self.keys.items()}
+        self.models[version] = {"status": status, "payload": p, "jws": tokens, "reason": ""}
+        return version
+
+    @staticmethod
+    def _sign_model(k, p: dict, tamper: str | None) -> str:
+        header = {"alg": k.alg, "typ": "vinyl-mind-model+json", "kid": _fp(k.public_raw)}
         if tamper == "alg":
             header["alg"] = "HS256"
+        if tamper == "other alg":
+            header["alg"] = "EdDSA" if k.alg != "EdDSA" else "ML-DSA-87"
         if tamper == "kid":
             header["kid"] = _fp(b"x" * 32)
         token = _jws(k, header, p)
@@ -241,10 +295,7 @@ class FakeHub:
             h, pl, s = token.split(".")
             p2 = dict(p, kinds={kk: dict(v, coef=[x + 0.5 for x in v["coef"]]) for kk, v in p["kinds"].items()})
             token = f"{h}.{_b64u(json.dumps(p2, separators=(',', ':')).encode())}.{s}"
-        if tamper == "unsigned":
-            token = _b64u(json.dumps(p).encode())
-        self.models[version] = {"status": status, "payload": p, "jws": token, "reason": ""}
-        return version
+        return _b64u(json.dumps(p).encode()) if tamper == "unsigned" else token
 
     def combine(self, feature_version: int = 1) -> dict:
         """Plain mean of the received coefficients of one feature version (the real hub weights and trims)."""
@@ -256,7 +307,7 @@ class FakeHub:
                 out[kind] = [round(float(x), 6) for x in np.mean(cs, axis=0)]
         return out
 
-    def entry(self, version: int) -> dict:
+    def entry(self, version: int, alg: str) -> dict:
         m = self.models[version]
         e = {"version": version, "status": m["status"], "feature_version": m["payload"]["feature_version"],
              "detector_version": m["payload"]["detector_version"], "chain_class": m["payload"]["chain_class"],
@@ -264,7 +315,7 @@ class FakeHub:
         if m["status"] == "withdrawn":
             e["reason"] = m["reason"]
         else:
-            e["jws"] = m["jws"]
+            e["jws"] = m["jws"][alg]             # by the server's key of the station's algorithm
         return e
 
     def _build(self) -> FastAPI:
@@ -280,16 +331,23 @@ class FakeHub:
                 return self.error(411, "length_required")
             if self.fail_next:
                 return self.error(self.fail_next.pop(0), "server_error")
-            return await call_next(request)
+            if len(request.headers.get("vinyl-mind-signature", "")) > self.max_header:
+                return Response("Request Header Fields Too Large", status_code=431)
+            answer = await call_next(request)
+            return Response("Gateway Timeout", status_code=504) if self.lose_answers else answer
 
         @app.get("/v1/server")
         def server():
-            out = {"name": "vinyl-mind", "version": "test", "public_key": _b64u(self.pub), "fingerprint": self.fp,
-                   "join": self.join_mode, "feature_versions": self.feature_versions, "clients": self.clients,
+            out = {"name": "vinyl-mind", "version": "test", "public_key": _b64u(self.keys["EdDSA"].public_raw),
+                   "fingerprint": self.fps["EdDSA"], "join": self.join_mode, "feature_versions": self.feature_versions, "clients": self.clients,
                    "detector_versions": self.detector_versions, "time": int(time.time() + self.time_offset),
                    "limits": {"max_body": 16384, "max_profiles": 16}}
             if self.connect_url:
                 out["connect_url"] = self.connect_url
+            if "ML-DSA-87" in self.keys:
+                out["keys"] = [{"alg": a, "public_key": _b64u(k.public_raw), "fingerprint": self.fps[a]}
+                               | ({"succession": self.succession} if a != "EdDSA" else {})
+                               for a, k in self.keys.items() if a != "EdDSA" or self.ed25519 != "off"]
             return out
 
         @app.post("/v1/join")
@@ -299,18 +357,24 @@ class FakeHub:
                 data = _strict(body)
             except (ValueError, AssertionError):
                 return self.error(422, "invalid")
-            if not isinstance(data, dict) or set(data) - {"public_key", "invitation", "binding"}:
+            known_fields = {"public_key", "invitation", "binding"} | ({"alg"} if "ML-DSA-87" in self.keys else set())
+            if not isinstance(data, dict) or set(data) - known_fields:
+                return self.error(422, "invalid")
+            alg = data.get("alg", "EdDSA")
+            if alg not in self.keys:
                 return self.error(422, "invalid")
             inv = data.get("invitation")
             if inv is not None and not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", inv):
                 return self.error(403, "invitation_invalid")
-            kfp = self._verify(request, body, join_key=_unb64u(data["public_key"]))
+            kfp = self._verify(request, body, join_key=(alg, _unb64u(data["public_key"])))
             if isinstance(kfp, Response):
                 return kfp
             bad = self._check_client(request)
             if bad:
                 return bad
             known = self.stations.get(kfp)
+            if alg == "EdDSA" and (self.ed25519 == "off" or (self.ed25519 == "existing" and known is None)):
+                return self.error(403, "signature_retired")
             if known is None and self.join_limit:
                 return self.error(429, "join_limit", headers={"Retry-After": "3600"})
             if known is None:
@@ -331,14 +395,15 @@ class FakeHub:
                     status, iid = "active", i["id"]
                     account = _strict(_unb64u(data["binding"].split(".")[1]))["account"] if data.get("binding") \
                         else None
-                self.stations[kfp] = known = {"public": _unb64u(data["public_key"]), "status": status,
+                self.stations[kfp] = known = {"alg": alg, "public": _unb64u(data["public_key"]), "status": status,
                                               "account": account, "invitation": iid}
                 code = 201
             else:
                 code = 200
             if known["status"] == "revoked":
                 return self.error(403, "revoked")
-            return JSONResponse({"station": kfp, "status": known["status"], "server": self.fp}, status_code=code)
+            return JSONResponse({"station": kfp, "status": known["status"], "server": self.fps[alg]}
+                                | ({"alg": alg} if "ML-DSA-87" in self.keys else {}), status_code=code)
 
         @app.get("/v1/me")
         async def me(request: Request):
@@ -347,6 +412,36 @@ class FakeHub:
                 return kfp
             return {"station": kfp, "status": self.stations[kfp]["status"], "joined_at": 1, "approved_at": None,
                     "profiles": [{"profile_id": p} for s, p in self.contributions if s == kfp], "reports": []}
+
+        @app.put("/v1/me/key")
+        async def move_key(request: Request):
+            if "ML-DSA-87" not in self.keys:
+                return self.error(404, "not_found")
+            body = await request.body()
+            kfp = self._station(request, body, allow_pending=True)
+            if isinstance(kfp, Response):
+                return kfp
+            data = _strict(body)
+            if set(data) != {"alg", "public_key", "proof"} or data["alg"] != "ML-DSA-87":
+                return self.error(422, "invalid")
+            if self.stations[kfp]["alg"] == "ML-DSA-87":
+                return self.error(409, "key_current")
+            raw = _unb64u(data["public_key"])
+            if len(raw) != 2592:
+                return self.error(400, "bad_key")
+            new = _fp(raw)
+            message = "\n".join(("vinyl-mind-key-v1", self.fps["ML-DSA-87"], kfp, new)).encode()
+            if not _verifies("ML-DSA-87", raw, _unb64u(data["proof"]), message):
+                return self.error(403, "bad_proof")
+            if new in self.stations or new in [n for _, n in self.moves]:
+                return self.error(409, "key_in_use")
+            self.stations[new] = self.stations.pop(kfp) | {"alg": "ML-DSA-87", "public": raw}
+            for d in (self.contributions, self.reports):
+                for k in [k for k in d if k[0] == kfp]:
+                    d[(new, *k[1:])] = d.pop(k)
+            self.moves.append((kfp, new))
+            return {"station": new, "alg": "ML-DSA-87", "status": self.stations[new]["status"],
+                    "server": self.fps["ML-DSA-87"]}
 
         @app.delete("/v1/me")
         async def leave(request: Request):
@@ -417,8 +512,9 @@ class FakeHub:
             etag = f'"m-{pub or 0}-{cand or 0}"'
             if request.headers.get("if-none-match") == etag:
                 return Response(status_code=304, headers={"ETag": etag})
-            return JSONResponse({"published": self.entry(pub) if pub else None,
-                                 "candidate": self.entry(cand) if cand else None}, headers={"ETag": etag})
+            alg = self.stations[kfp]["alg"]
+            return JSONResponse({"published": self.entry(pub, alg) if pub else None,
+                                 "candidate": self.entry(cand, alg) if cand else None}, headers={"ETag": etag})
 
         @app.get("/v1/models/{version}")
         async def model(version: int, request: Request):
@@ -427,7 +523,7 @@ class FakeHub:
                 return kfp
             if version not in self.models:
                 return self.error(404, "not_found")
-            return self.entry(version)
+            return self.entry(version, self.stations[kfp]["alg"])
 
         @app.put("/v1/profiles/{pid}/checks/{version}")
         async def check(pid: str, version: int, request: Request):
@@ -461,15 +557,16 @@ class FakeAccount:
     authorization), and the token endpoint, which hands out a bound invitation of the hub with a signed binding."""
 
     def __init__(self, hub, invite=None):
-        """`hub`: the FakeHub (or anything with `url` and `fp`); `invite(bound=True)` → (id, code) takes an invitation
-        from the hub's pool (the FakeHub's own by default, the real hub's command line in the end-to-end test)."""
+        """`hub`: the FakeHub (or anything with `url`, `alg` and `fps`); `invite(bound=True)` → (id, code) takes an
+        invitation from the hub's pool (the FakeHub's own by default, the real hub's command line in the end-to-end
+        test)."""
         self.hub = hub
         self.invite = invite or hub.invite
-        self.key = Ed25519PrivateKey.generate()
-        self.public_b64u = _b64u(_raw(self.key.public_key()))
-        self.kid = _fp(_raw(self.key.public_key()))
+        self.key = _Ed() if hub.alg == "EdDSA" else _ml()
+        self.public_b64u = _b64u(self.key.public_raw)
+        self.kid = _fp(self.key.public_raw)
         if hasattr(hub, "binding_keys"):
-            hub.binding_keys[self.kid] = _raw(self.key.public_key())
+            hub.binding_keys[self.kid] = (self.key.alg, self.key.public_raw)
         self.account = _b64u(secrets.token_bytes(16))
         self.codes: dict = {}
         self.devices: dict = {}
@@ -509,14 +606,14 @@ class FakeAccount:
     def binding(self, invitation_id: int, station: str, key=None) -> str:
         """As internal/binding.Sign of the hub does it."""
         now = int(time.time())
-        return _jws(key or self.key, {"alg": "EdDSA", "typ": "vinyl-mind-binding+json", "kid": self.kid},
+        return _jws(key or self.key, {"alg": self.key.alg, "typ": "vinyl-mind-binding+json", "kid": self.kid},
                     {"v": 1, "invitation_id": invitation_id, "station": station, "account": self.account, "iat": now,
                      "exp": now + 72 * 3600})
 
     def _grant(self, station: str) -> dict:
         iid, code = self.invite(bound=True)
         out = {"invitation": code, "binding": self.binding(iid, self.bind_station or station, self.sign_with),
-               "server_url": self.server_url or self.hub.url, "server_fingerprint": self.server_fp or self.hub.fp}
+               "server_url": self.server_url or self.hub.url, "server_fingerprint": self.server_fp or self.hub.fps["EdDSA"]}
         if self.omit_binding:
             del out["binding"]
         self.issued.append(out | {"invitation_id": iid})
@@ -605,9 +702,16 @@ def _serve(app, name: str):
     return srv, f"http://127.0.0.1:{srv.port}"
 
 
-@pytest.fixture()
-def hub():
-    h = FakeHub()
+def _needs_mldsa():
+    if not signatures.available("ML-DSA-87"):
+        pytest.skip(signatures.missing_reason())
+
+
+@pytest.fixture(params=["ed25519", "ml-dsa"])
+def hub(request):
+    if request.param == "ml-dsa":
+        _needs_mldsa()
+    h = FakeHub(mldsa=request.param == "ml-dsa")
     srv, h.url = _serve(h.app, "fake-hub")
     yield h
     srv.stop()
@@ -709,33 +813,42 @@ def test_signing_test_vector():
             vinylmind.unb64u(bad)
 
 
-def test_signed_request_verifies_independently(tmp_path):
-    key = vinylmind.StationKey.generate()
+@pytest.mark.parametrize("alg", signatures.ALGORITHMS)
+def test_signed_request_verifies_independently(alg):
+    if alg != "EdDSA":
+        _needs_mldsa()
+    key = vinylmind.StationKey.generate(alg)
     body = b'{"a":1}'
     server = "SHA256:If4x36FUomFia/hUBG/SJxt77UtqvkWqWId+9H+XIbk"
     h = vinylmind.sign_headers(key, server, "put", "/v1/profiles/abc?x=1", body, now=1793000000)
     assert h["Vinyl-Mind-Key"] == _fp(key.public_raw) and h["Vinyl-Mind-Timestamp"] == "1793000000"
     assert re.fullmatch(r"[A-Za-z0-9_-]{22,64}", h["Vinyl-Mind-Nonce"]) and len(_unb64u(h["Vinyl-Mind-Nonce"])) >= 16
-    message = "\n".join(("vinyl-mind-request-v1", server, "PUT", "/v1/profiles/abc?x=1",
-                         hashlib.sha256(body).hexdigest(), "1793000000", h["Vinyl-Mind-Nonce"],
+    message = "\n".join(("vinyl-mind-request-v1" if alg == "EdDSA" else "vinyl-mind-request-v2", server, "PUT",
+                         "/v1/profiles/abc?x=1", hashlib.sha256(body).hexdigest(), "1793000000", h["Vinyl-Mind-Nonce"],
                          h["Vinyl-Mind-Key"])).encode()
-    Ed25519PublicKey.from_public_bytes(key.public_raw).verify(_unb64u(h["Vinyl-Mind-Signature"]), message)
+    assert _verifies(alg, key.public_raw, _unb64u(h["Vinyl-Mind-Signature"]), message)
     assert not message.endswith(b"\n")
     assert vinylmind.sign_headers(key, server, "PUT", "/p", body)["Vinyl-Mind-Nonce"] != h["Vinyl-Mind-Nonce"]
     # an empty body is signed as the hash of the empty string
-    assert hashlib.sha256(b"").hexdigest().encode() in vinylmind.request_message(server, "GET", "/v1/me", b"", "1", "n",
-                                                                                  "k")
+    assert hashlib.sha256(b"").hexdigest().encode() in vinylmind.request_message(alg, server, "GET", "/v1/me", b"", "1",
+                                                                                  "n", "k")
 
 
-def test_jws_verification():
-    server = Ed25519PrivateKey.generate()
-    raw, kid = _raw(server.public_key()), _fp(_raw(server.public_key()))
+@pytest.mark.parametrize("alg", signatures.ALGORITHMS)
+def test_jws_verification(alg):
+    if alg != "EdDSA":
+        _needs_mldsa()
+    make = _Ed if alg == "EdDSA" else _ml
+    server = make()
+    raw, kid = server.public_raw, _fp(server.public_raw)
     payload = {"server": kid, "x": 1}
-    head = {"alg": "EdDSA", "typ": "vinyl-mind-model+json", "kid": kid}
-    assert vinylmind.verify_jws(_jws(server, head, payload), raw, kid) == payload
-    other = Ed25519PrivateKey.generate()
+    head = {"alg": alg, "typ": "vinyl-mind-model+json", "kid": kid}
+    assert vinylmind.verify_jws(_jws(server, head, payload), raw, kid, alg) == payload
+    other = make()
     cases = {
         "alg": _jws(server, head | {"alg": "none"}, payload),
+        # the algorithm is the accepted key's; one that the document names instead is never tried
+        "other alg": _jws(server, head | {"alg": "EdDSA" if alg != "EdDSA" else "ML-DSA-87"}, payload),
         "typ": _jws(server, head | {"typ": "JWT"}, payload),
         "kid": _jws(server, head | {"kid": _fp(b"y" * 32)}, payload),
         "signature": _jws(other, head, payload),
@@ -747,7 +860,7 @@ def test_jws_verification():
     cases["payload changed"] = ".".join((tok[0], _b64u(b'{"server":"' + kid.encode() + b'","x":2}'), tok[2]))
     for name, token in cases.items():
         with pytest.raises(vinylmind.HubError) as e:
-            vinylmind.verify_jws(token, raw, kid)
+            vinylmind.verify_jws(token, raw, kid, alg)
         assert e.value.code == "model_rejected", name
 
 
@@ -811,21 +924,26 @@ def test_canonical_server_url():
     assert not vinylmind.accepts_client(["vinyl-check/0.9.*", "other/*"])
 
 
-def test_station_key_files(tmp_path):
+@pytest.mark.parametrize("alg", signatures.ALGORITHMS)
+def test_station_key_files(tmp_path, alg):
+    if alg != "EdDSA":
+        _needs_mldsa()
     fp = "SHA256:If4x36FUomFia/hUBG/SJxt77UtqvkWqWId+9H+XIbk"
-    path = vinylmind.key_file(tmp_path, fp)
-    assert path.parent == tmp_path / vinylmind.KEY_DIR and vinylmind.key_file(tmp_path, fp, pending=True) != path
-    assert vinylmind.key_file(tmp_path, "SHA256:" + "A" * 43) != path                     # one key per hub
-    key = vinylmind.StationKey.generate()
+    path = vinylmind.key_file(tmp_path, fp, alg)
+    assert path.parent == tmp_path / vinylmind.KEY_DIR and vinylmind.key_file(tmp_path, fp, alg, pending=True) != path
+    assert vinylmind.key_file(tmp_path, "SHA256:" + "A" * 43, alg) != path                # one key per hub
+    # the name an earlier version looks for is that of an Ed25519 key only
+    assert (path.name == hashlib.sha256(fp.encode()).hexdigest()[:32] + ".key") == (alg == "EdDSA")
+    key = vinylmind.StationKey.generate(alg)
     key.save(path)
     if os.name == "posix":
         assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
         os.chmod(path, 0o644)                                                              # narrowed again on load
     again = vinylmind.StationKey.load(path)
-    assert again.fingerprint == key.fingerprint == _fp(key.public_raw)
+    assert again.fingerprint == key.fingerprint == _fp(key.public_raw) and again.alg == key.alg == alg
     if os.name == "posix":
         assert path.stat().st_mode & 0o777 == 0o600
-    assert repr(key) == f"StationKey({key.fingerprint})" and "PRIVATE" not in repr(key)
+    assert repr(key) == f"StationKey({alg}, {key.fingerprint})" and "PRIVATE" not in repr(key)
     vinylmind.StationKey.delete(path)
     assert vinylmind.StationKey.load(path) is None
 
@@ -1222,15 +1340,13 @@ def test_models_outlive_a_disconnect_by_the_hub(station, hub):
     st = station.get("/api/vinylmind").json()
     assert st["notice"]["code"] == "revoked" and st["prior"]["ref"] == v1
     # a hub with another key: what the old one signed goes
-    hub.key = Ed25519PrivateKey.generate()
-    hub.pub = _raw(hub.key.public_key())
-    hub.fp = _fp(hub.pub)
+    hub.new_keys("ML-DSA-87" in hub.keys)
     hub.stations.clear()
     st = _join(station, hub)
     assert st["state"] == "active" and st["prior"] is None and st["model"] is None
 
 
-@pytest.mark.parametrize("tamper", ["unsigned", "kid", "signature", "alg", "scaling", "server"])
+@pytest.mark.parametrize("tamper", ["unsigned", "kid", "signature", "alg", "other alg", "scaling", "server"])
 def test_refuses_unsigned_or_wrongly_signed_model(station, hub, tamper):
     _join(station, hub)
     station.put("/api/vinylmind", json={"contribute": True})
@@ -1240,12 +1356,12 @@ def test_refuses_unsigned_or_wrongly_signed_model(station, hub, tamper):
         kw["scaling"] = {"center": [0.0] * 10, "scale": [1.0] * 10}
     elif tamper == "server":
         kw["server"] = _fp(b"s" * 32)
-    hub.publish(hub.combine(), tamper=tamper if tamper in ("unsigned", "kid", "signature", "alg") else None, **kw)
+    hub.publish(hub.combine(), tamper=tamper if tamper not in ("scaling", "server") else None, **kw)
     station.put("/api/vinylmind", json={"use_model": True})
     r = station.post("/api/vinylmind/sync")
     assert r.status_code == 502
     expected = {"unsigned": "not signed", "kid": "another key", "signature": "signature is not valid",
-                "alg": "not signed", "scaling": "shared scaling", "server": "another key"}[tamper]
+                "alg": "not signed", "other alg": "not signed", "scaling": "shared scaling", "server": "another key"}[tamper]
     assert expected in r.json()["detail"], r.json()
     st = station.get("/api/vinylmind").json()
     assert st["model"] is None and st["prior"] is None and expected in st["last_error"]
@@ -1276,6 +1392,410 @@ def test_clock_skew_is_shown(station, hub):
     assert info["skew_warning"] and 115 <= info["skew_s"] <= 125
     hub.time_offset = 0
     assert not station.get("/api/vinylmind/server").json()["skew_warning"]
+
+
+# ─── From Ed25519 to ML-DSA-87 (spec/signing.md) ─────────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def moving(station):
+    """A station that joined a hub from before version 0.2 and contributed; `moving.update()` updates the hub."""
+    _needs_mldsa()
+    h = FakeHub()
+    srv, h.url = _serve(h.app, "fake-hub")
+    _join(station, h)
+    station.put("/api/vinylmind", json={"contribute": True, "use_model": True})
+    station.post("/api/vinylmind/sync")
+    h.publish(h.combine())
+    assert station.post("/api/vinylmind/sync").json()["status"]["model"]["adopted"] == ["click"]
+
+    class Moving:
+        hub, vm, c = h, station.app_.state.vinylmind, station
+        old = station.get("/api/vinylmind").json()["station_fingerprint"]
+
+        @staticmethod
+        def update():
+            """The hub keeps its Ed25519 key and gets a second one, as version 0.2 does on its first start."""
+            ml = _ml()
+            h.keys["ML-DSA-87"], h.fps["ML-DSA-87"] = ml, _fp(ml.public_raw)
+            h.succession = _jws(h.keys["EdDSA"], {"alg": "EdDSA", "typ": "vinyl-mind-succession+json",
+                                                  "kid": h.fps["EdDSA"]},
+                                {"spec": "vinyl-mind/succession", "from": h.fps["EdDSA"], "to": h.fps["ML-DSA-87"],
+                                 "alg": "ML-DSA-87"})
+            for m in h.models.values():
+                m["jws"]["ML-DSA-87"] = h._sign_model(ml, m["payload"] | {"server": h.fps["ML-DSA-87"]}, None)
+            return h
+
+        @staticmethod
+        def files() -> list:
+            return sorted(f.name.split(".", 1)[1] for f in _key_dir(station.app_).iterdir())
+
+        @staticmethod
+        def status() -> dict:
+            return station.get("/api/vinylmind").json()
+
+        @staticmethod
+        def restart():
+            """The engine stops and starts again: a new VinylMind on the same database and key files."""
+            from vinylcheck.vinylmind import VinylMind
+            before = station.app_.state.vinylmind
+            vm = VinylMind(before.cfg, before.db)
+            vm.client_options = before.client_options
+            return vm
+    yield Moving
+    srv.stop()
+
+
+def test_station_moves_to_mldsa_by_itself(moving):
+    vm, hub, c = moving.vm, moving.hub, moving.c
+    before = moving.status()
+    assert moving.files() == ["key"] and before["joined"]["alg"] == "EdDSA" and before["signature_note"] is None
+    assert before["joined"]["fingerprints"] == [{"alg": "EdDSA", "fingerprint": hub.fps["EdDSA"]}]
+    moving.update()
+    # nothing special: the next look at what the hub accepts, in the background, moves the station
+    j = vm.joined()
+    vm._set_join(server=j["server"] | {"checked_at": time.time() - vinylmind.SERVER_REFRESH_S})
+    vm.next_attempt = 0
+    n = len(hub.requests)
+    assert "error" not in vm.run_round()
+    st = moving.status()
+    assert st["state"] == "active" and st["joined"]["alg"] == "ML-DSA-87" and st["last_error"] is None
+    assert st["joined"]["fingerprint"] == hub.fps["ML-DSA-87"] and st["station_fingerprint"] == next(iter(hub.stations))
+    assert st["joined"]["fingerprints"] == [{"alg": "ML-DSA-87", "fingerprint": hub.fps["ML-DSA-87"]},
+                                            {"alg": "EdDSA", "fingerprint": hub.fps["EdDSA"]}]
+    assert hub.moves == [(moving.old, st["station_fingerprint"])] and moving.files() == ["mldsa.key"]
+    # first a request with a signature of the new size on a path that checks none, then the change, signed with the
+    # old key; all under the size the hub reads
+    calls = [(m, t, len(h.get("vinyl-mind-signature", "")), len(b)) for m, t, h, b in hub.requests[n:]]
+    assert calls[:2] == [("GET", "/v1/server", 0, 0), ("GET", "/v1/server", 6170, 0)]
+    assert calls[2][:3] == ("PUT", "/v1/me/key", 86) and calls[2][3] < vinylmind.MAX_REQUEST_BYTES
+    # the same station: nothing is sent, checked or reported again, and everything stays
+    assert {s for s, _ in hub.contributions} == {st["station_fingerprint"]} and len(hub.contributions) == 2
+    assert st["model"] == before["model"] and st["prior"] == before["prior"]
+    n = len(hub.requests)
+    r = c.post("/api/vinylmind/sync").json()["result"]
+    assert r == {"contributions": {"sent": 0, "withdrawn": 0, "waiting": False}, "model": "unchanged"}
+    assert not [q for q in hub.requests[n:] if q[0] == "PUT"] and len(hub.moves) == 1
+    # the next model is signed with the new key, and only that one is accepted
+    hub.publish(hub.combine())
+    assert c.post("/api/vinylmind/sync").json()["result"]["model"] == "new"
+    v = hub.publish(hub.combine())
+    hub.models[v]["jws"]["ML-DSA-87"] = hub.models[v]["jws"]["EdDSA"]
+    r = c.post("/api/vinylmind/sync")
+    assert r.status_code == 502 and "not signed" in r.json()["detail"]
+
+
+def test_update_of_the_station_looks_at_once(moving):
+    """What an earlier version stored has neither an algorithm nor the hub's algorithms: the first round after the
+    update asks, not the one a day later."""
+    vm = moving.vm
+    moving.update()
+    j = vm.joined()
+    old = {k: v for k, v in j.items() if k not in ("alg", "next")}
+    old["server"] = {k: v for k, v in j["server"].items() if k not in ("algs", "fingerprints")}
+    vm._put(vinylmind.S_JOIN, old)
+    vm.next_attempt = 0
+    vm.run_round()
+    assert moving.status()["joined"]["alg"] == "ML-DSA-87" and moving.status()["state"] == "active"
+
+
+def test_move_whose_answer_was_lost(moving):
+    """The hub took the new key, the station never heard of it: the old key is unknown from then on, and the station
+    asks with the new one instead of believing it was thrown out."""
+    vm, hub = moving.vm, moving.hub
+    moving.update()
+    real = vinylmind.Client.move_key
+
+    def cut(self, *a):
+        hub.lose_answers = True
+        return real(self, *a)
+    vinylmind.Client.move_key = cut
+    try:
+        with pytest.raises(vinylmind.HubError):
+            vm.run_round(force=True)
+    finally:
+        vinylmind.Client.move_key = real
+    assert len(hub.moves) == 1 and moving.files() == ["key", "mldsa.key"]        # both keys are kept while it is open
+    st = moving.status()
+    assert st["state"] == "active" and st["joined"]["alg"] == "EdDSA" and st["last_error"]
+    hub.lose_answers = False
+    again = moving.restart()                                                    # also over a restart of the engine
+    assert again.joined()["next"]["station"] == hub.moves[0][1] and moving.files() == ["key", "mldsa.key"]
+    assert "error" not in again.run_round(force=True)
+    st = moving.status()
+    assert st["state"] == "active" and st["joined"]["alg"] == "ML-DSA-87" and st["notice"] is None
+    assert st["station_fingerprint"] == hub.moves[0][1] and len(hub.moves) == 1 and moving.files() == ["mldsa.key"]
+    assert "next" not in (again.joined() or {}) or again.joined()["next"] is None
+
+
+@pytest.mark.parametrize("cut", ["before the key was written", "before it was sent", "after the answer"])
+def test_move_cut_off(moving, cut, monkeypatch):
+    """The computer goes off at any point of the change: the next start finishes or repeats it."""
+    vm, hub = moving.vm, moving.hub
+    moving.update()
+
+    class PowerCut(BaseException):
+        pass
+
+    def off(*a, **kw):
+        raise PowerCut
+
+    if cut == "before the key was written":
+        monkeypatch.setattr(vinylmind.StationKey, "save", off)
+    elif cut == "before it was sent":
+        monkeypatch.setattr(vinylmind.Client, "move_key", off)
+    else:
+        monkeypatch.setattr(vinylmind.StationKey, "delete", staticmethod(off))
+    with pytest.raises(PowerCut):
+        vm.run_round(force=True)
+    monkeypatch.undo()
+    assert moving.files() == {"before the key was written": ["key"]}.get(cut, ["key", "mldsa.key"])
+    again = moving.restart()
+    if cut == "after the answer":
+        assert moving.files() == ["mldsa.key"]                                  # the useless old key goes at the start
+    again.run_round(force=True)
+    assert "error" not in again.run_round(force=True)
+    st = moving.status()
+    assert st["state"] == "active" and st["joined"]["alg"] == "ML-DSA-87" and moving.files() == ["mldsa.key"]
+    assert len(hub.moves) == 1 and set(hub.stations) == {st["station_fingerprint"]}
+
+
+@pytest.mark.parametrize("answer", ["key_in_use", "bad_proof", "invalid", "not_found", "413"])
+def test_hub_refuses_the_new_key(moving, answer, monkeypatch):
+    """A definite no: the old key goes on as if nothing had been, and a later look tries again with another key."""
+    vm, hub = moving.vm, moving.hub
+    moving.update()
+    real = vinylmind.Client.move_key
+
+    def refuse(self, new, server_fp):
+        status = {"key_in_use": 409, "bad_proof": 403, "invalid": 422, "not_found": 404, "413": 413}[answer]
+        raise vinylmind._hub_error(status, None if answer == "413" else answer, "no", None)
+    monkeypatch.setattr(vinylmind.Client, "move_key", refuse)
+    vm.note_retrained()
+    r = vm.run_round(force=True)
+    assert "contributions" in r and moving.files() == ["key"]                   # the round went on with the old key
+    st = moving.status()
+    assert st["state"] == "active" and st["joined"]["alg"] == "EdDSA" and st["last_error"] is None
+    monkeypatch.setattr(vinylmind.Client, "move_key", real)
+    vm.run_round(force=True)
+    assert moving.status()["joined"]["alg"] == "ML-DSA-87" and len(hub.moves) == 1
+
+
+def test_no_move_where_the_long_signature_does_not_get_through(moving):
+    """A proxy in front of the hub refuses headers of 6 KiB. After the change every request would need one, and there
+    is no way back: the station finds out before, and stays with its old key."""
+    hub = moving.update()
+    hub.max_header = 4096
+    r = moving.vm.run_round(force=True)
+    assert "contributions" in r and not hub.moves and moving.files() == ["key"]
+    st = moving.status()
+    assert st["state"] == "active" and st["joined"]["alg"] == "EdDSA" and st["last_error"] is None
+    hub.max_header = 8192
+    moving.vm.run_round(force=True)
+    assert moving.status()["joined"]["alg"] == "ML-DSA-87"
+
+
+def test_move_needs_the_succession_of_the_accepted_key(moving):
+    """Another key next to the right Ed25519 key, without that key's word for it: refused as a whole."""
+    hub = moving.update()
+    other, good = _ml(), hub.succession
+    for name, token in {
+            "none": None, "text": "x", "of another key": _jws(_Ed(), {"alg": "EdDSA", "typ":
+                                                                      "vinyl-mind-succession+json", "kid":
+                                                                      hub.fps["EdDSA"]}, _strict(_unb64u(
+                                                                          good.split(".")[1]))),
+            "for another key": _jws(hub.keys["EdDSA"], {"alg": "EdDSA", "typ": "vinyl-mind-succession+json",
+                                                        "kid": hub.fps["EdDSA"]},
+                                    {"spec": "vinyl-mind/succession", "from": hub.fps["EdDSA"],
+                                     "to": _fp(other.public_raw), "alg": "ML-DSA-87"}),
+            # a model signed with the same key is no succession, whatever it says
+            "of another type": _jws(hub.keys["EdDSA"], {"alg": "EdDSA", "typ": "vinyl-mind-model+json",
+                                                        "kid": hub.fps["EdDSA"]},
+                                    _strict(_unb64u(good.split(".")[1])))}.items():
+        hub.succession = token
+        r = moving.c.post("/api/vinylmind/sync")
+        assert r.status_code == 422 and "succession" in r.json()["detail"], name
+        assert moving.status()["joined"]["alg"] == "EdDSA" and moving.files() == ["key"] and not hub.moves, name
+    hub.succession = good
+    moving.c.post("/api/vinylmind/sync")
+    assert moving.status()["joined"]["alg"] == "ML-DSA-87"
+
+
+def test_no_way_back_to_ed25519(moving):
+    """A hub, or someone in its place, that shows only the old key after the change gets nothing more, although the
+    station once accepted exactly that key."""
+    hub = moving.update()
+    moving.c.post("/api/vinylmind/sync")
+    ml = hub.keys.pop("ML-DSA-87")
+    n = len(hub.requests)
+    r = moving.c.post("/api/vinylmind/sync")
+    assert r.status_code == 409 and "another key" in r.json()["detail"]
+    assert moving.status()["state"] == "key_changed"
+    assert [q[:2] for q in hub.requests[n:]] == [("GET", "/v1/server")]
+    assert moving.c.get("/api/vinylmind/server").json()["same_key"] is False
+    hub.keys["ML-DSA-87"] = ml
+
+
+def test_waiting_or_leaving_with_an_open_change(moving, monkeypatch):
+    """Leaving in the middle of a change signs with the key the hub knows, and takes both key files along."""
+    vm, hub = moving.vm, moving.hub
+    moving.update()
+    real = vinylmind.Client.move_key
+    monkeypatch.setattr(vinylmind.Client, "move_key", lambda self, *a: (_ for _ in ()).throw(
+        vinylmind.HubError("gone", code="unreachable")))
+    with pytest.raises(vinylmind.HubError):
+        vm.run_round(force=True)
+    assert vm.joined()["next"] and moving.files() == ["key", "mldsa.key"]
+    assert moving.c.post("/api/vinylmind/leave").status_code == 502             # nobody knows which key is the right one
+    monkeypatch.setattr(vinylmind.Client, "move_key", real)
+    assert moving.c.post("/api/vinylmind/leave").json()["state"] == "not_joined"
+    assert not hub.stations and not hub.contributions and moving.files() == []
+
+
+def test_forget_takes_both_keys(moving, monkeypatch):
+    vm = moving.vm
+    moving.update()
+    monkeypatch.setattr(vinylmind.Client, "move_key", lambda self, *a: (_ for _ in ()).throw(
+        vinylmind.HubError("gone", code="unreachable")))
+    with pytest.raises(vinylmind.HubError):
+        vm.run_round(force=True)
+    assert moving.c.post("/api/vinylmind/leave", json={"forget": True}).json()["state"] == "not_joined"
+    assert moving.files() == []
+
+
+def test_station_thrown_out_during_a_change(moving, monkeypatch):
+    """Neither key is known any more: disconnected as always, with the reason, and no key file stays."""
+    vm, hub = moving.vm, moving.hub
+    moving.update()
+    real = vinylmind.Client.move_key
+
+    def gone(self, *a):
+        hub.stations.clear()
+        return real(self, *a)
+    monkeypatch.setattr(vinylmind.Client, "move_key", gone)
+    with pytest.raises(vinylmind.HubError):
+        vm.run_round(force=True)
+    st = moving.status()
+    assert st["state"] == "not_joined" and st["notice"]["code"] == "unknown" and moving.files() == []
+    assert st["prior"] is not None                                              # the model stays, as after any other end
+    # and it still belongs to this hub, whichever of its keys the station takes now
+    st = _join(moving.c, hub)
+    assert st["joined"]["alg"] == "ML-DSA-87" and st["prior"] is not None
+
+
+def test_installation_without_mldsa(moving, monkeypatch):
+    """An old `cryptography` and an old OpenSSL: the station stays with Ed25519 and says what is missing."""
+    hub = moving.update()
+    monkeypatch.setattr(signatures, "available", lambda alg: alg == "EdDSA")
+    r = moving.c.post("/api/vinylmind/sync")
+    assert r.status_code == 200 and not hub.moves
+    st = moving.status()
+    assert st["joined"]["alg"] == "EdDSA" and "cryptography 48" in st["signature_note"] and st["state"] == "active"
+    # it is shown the one fingerprint it goes by: next to a forged Ed25519 key, the real ML-DSA-87 key would prove nothing
+    assert st["joined"]["fingerprints"] == [{"alg": "EdDSA", "fingerprint": hub.fps["EdDSA"]}]
+    info = moving.c.get("/api/vinylmind/server").json()
+    assert info["alg"] == "EdDSA" and info["fingerprint"] == hub.fps["EdDSA"] and len(info["fingerprints"]) == 1
+    moving.c.post("/api/vinylmind/leave")
+    r = moving.c.post("/api/vinylmind/join", json={"invitation": hub.invite()[1], "fingerprint": hub.fps["ML-DSA-87"]})
+    assert r.status_code == 409 and not hub.stations
+    r = moving.c.post("/api/vinylmind/join", json={"invitation": hub.invite()[1], "fingerprint": hub.fps["EdDSA"]})
+    assert r.json()["state"] == "active" and r.json()["joined"]["alg"] == "EdDSA"
+    # the operator admits no new Ed25519 stations, then none at all
+    moving.c.post("/api/vinylmind/leave")
+    hub.ed25519 = "existing"
+    r = moving.c.post("/api/vinylmind/join", json={"invitation": hub.invite()[1], "fingerprint": hub.fps["EdDSA"]})
+    assert r.status_code == 502 and "Update vinyl-check" in r.json()["detail"] and moving.files() == []
+    hub.ed25519 = "off"
+    info = moving.c.get("/api/vinylmind/server").json()
+    assert info["alg"] is None and "ML-DSA-87" in info["signature_note"]
+    r = moving.c.post("/api/vinylmind/join", json={"invitation": hub.invite()[1], "fingerprint": info["fingerprint"]})
+    assert r.status_code == 409 and "cryptography 48" in r.json()["detail"] and moving.files() == []
+
+
+def test_mldsa_gone_from_the_installation_is_no_lost_key(moving, monkeypatch):
+    """A system put back to an older OpenSSL: the key is there, only of no use for now."""
+    moving.update()
+    moving.c.post("/api/vinylmind/sync")
+    impl = signatures._mldsa()
+    monkeypatch.setattr(signatures, "_mldsa", lambda: None)
+    r = moving.c.post("/api/vinylmind/sync")
+    assert r.status_code == 409 and "cryptography 48" in r.json()["detail"]
+    st = moving.status()
+    assert st["state"] == "active" and "cryptography 48" in st["signature_note"] and moving.files() == ["mldsa.key"]
+    assert moving.c.post("/api/vinylmind/leave").status_code == 409
+    monkeypatch.setattr(signatures, "_mldsa", lambda: impl)
+    assert moving.c.post("/api/vinylmind/sync").status_code == 200
+
+
+def test_ed25519_retired_before_the_station_moved(moving):
+    hub = moving.update()
+    hub.ed25519 = "off"
+    r = moving.c.post("/api/vinylmind/sync")
+    assert r.status_code == 502 and "connect again" in r.json()["detail"]
+    st = moving.status()
+    assert st["state"] == "active" and "Ed25519" in st["last_error"]            # not thrown out: the operator may relent
+    hub.ed25519 = "on"
+    moving.c.post("/api/vinylmind/sync")
+    assert moving.status()["joined"]["alg"] == "ML-DSA-87"
+
+
+def test_older_version_put_back_and_forward_again(moving):
+    """Version 1.7 does not find a key under the name it knows and says so; this version finds its own again."""
+    vm = moving.vm
+    moving.update()
+    moving.c.post("/api/vinylmind/sync")
+    j = vm.joined()
+    assert not (_key_dir(moving.c.app_) / (hashlib.sha256(j["fingerprint"].encode()).hexdigest()[:32] + ".key")).exists()
+    vm._set_join(status="key_lost")                                             # what 1.7 writes then
+    assert moving.restart().joined()["status"] == "active"
+    assert moving.c.post("/api/vinylmind/sync").status_code == 200
+
+
+@pytest.mark.parametrize("mode", ["existing", "off"])
+@pytest.mark.parametrize("flow", ["browser", "device"])
+def test_sign_in_while_ed25519_ends(station, account, mode, flow):
+    """The account service names the hub by its Ed25519 key also when the hub takes no signatures with it any more."""
+    hub = account.hub
+    if hub.alg == "EdDSA":
+        pytest.skip("needs a hub with ML-DSA-87")
+    hub.ed25519 = mode
+    station.put("/api/vinylmind", json={"url": hub.url})
+    info = station.get("/api/vinylmind/server").json()
+    assert info["alg"] == "ML-DSA-87" and {f["fingerprint"] for f in info["fingerprints"]} == set(hub.fps.values())
+    r = station.post("/api/vinylmind/connect", json={"flow": flow}).json()
+    if flow == "browser":
+        assert station.get(account.browse(r["url"])).status_code == 200
+    deadline = time.time() + 15
+    while time.time() < deadline and station.get("/api/vinylmind").json()["state"] != "active":
+        time.sleep(0.2)
+    st = station.get("/api/vinylmind").json()
+    assert st["state"] == "active" and st["joined"]["alg"] == "ML-DSA-87"
+    assert account.issued[-1]["server_fingerprint"] == hub.fps["EdDSA"]
+    station.put("/api/vinylmind", json={"contribute": True})
+    assert station.post("/api/vinylmind/sync").json()["result"]["contributions"]["sent"] == 2
+
+
+def test_reconnect_moves_as_well(station, account, monkeypatch):
+    """Connecting again with the account takes the strongest key the hub has, never a weaker one than before."""
+    hub = account.hub
+    if hub.alg == "EdDSA":
+        pytest.skip("needs a hub with ML-DSA-87")
+    monkeypatch.setattr(signatures, "available", lambda alg: alg == "EdDSA")
+    station.put("/api/vinylmind", json={"url": hub.url})
+    info = station.get("/api/vinylmind/server").json()
+    r = station.post("/api/vinylmind/connect", json={"flow": "browser", "fingerprint": info["fingerprint"]}).json()
+    assert station.get(account.browse(r["url"])).status_code == 200
+    st = station.get("/api/vinylmind").json()
+    assert st["joined"]["alg"] == "EdDSA" and st["joined"]["fingerprint"] == hub.fps["EdDSA"]
+    monkeypatch.undo()
+    r = station.post("/api/vinylmind/connect", json={"flow": "browser", "reconnect": True}).json()
+    assert station.get(account.browse(r["url"])).status_code == 200
+    st = station.get("/api/vinylmind").json()
+    assert st["joined"]["alg"] == "ML-DSA-87" and set(hub.stations) == {st["station_fingerprint"]}
+    assert [f.name.split(".", 1)[1] for f in _key_dir(station.app_).iterdir()] == ["mldsa.key"]
+    monkeypatch.setattr(signatures, "available", lambda alg: alg == "EdDSA")
+    r = station.post("/api/vinylmind/connect", json={"flow": "browser", "reconnect": True})
+    assert r.status_code == 409 and "cryptography 48" in r.json()["detail"]
+    assert station.get("/api/vinylmind").json()["joined"]["alg"] == "ML-DSA-87"
 
 
 # ─── Feature version 2 ───────────────────────────────────────────────────────────────────────────────────────────
@@ -1331,7 +1851,7 @@ def test_export_import_round_trip(station, tmp_path, hub):
         assert json.loads(other.state.db.setting("learn_model"))["prior_kinds"] == ["click"]
         # a global model as the hub delivers it (JWS): verified once the station accepted that hub's key
         v = hub.publish({"click": package["kinds"]["click"]["coef"]})
-        token = hub.models[v]["jws"]
+        token = hub.models[v]["jws"][hub.alg]
         assert c.post("/api/vinylmind/import", content=token.encode()).json()["package"]["signature"] == "unverified"
         _join(c, hub)
         d = c.post("/api/vinylmind/import", content=token.encode()).json()["package"]
@@ -1410,7 +1930,7 @@ def test_connect_in_the_browser(station, account, caplog):
     st = r["status"]
     assert st["connect"]["kind"] == "browser" and st["connect"]["status"] == "waiting"
     assert q["state"] not in json.dumps(st)                               # the interface sees the progress only
-    pending_key = vinylmind.key_file(app.state.cfg.state_dir, hub.fp, pending=True)
+    pending_key = vinylmind.key_file(app.state.cfg.state_dir, hub.fp, hub.alg, pending=True)
     assert pending_key.exists() and vinylmind.StationKey.load(pending_key).fingerprint == q["station"]
 
     back = account.browse(r["url"])                                        # sign in and confirm on the website
@@ -1425,8 +1945,8 @@ def test_connect_in_the_browser(station, account, caplog):
     assert call["client_id"] == "vinyl-check" and call["station"] == q["station"]
     assert _b64u(hashlib.sha256(call["code_verifier"].encode()).digest()) == q["code_challenge"]
     join = [b for m, t, h, b in hub.requests if t == "/v1/join"][-1]
-    assert set(json.loads(join)) == {"public_key", "invitation", "binding"}
-    assert not pending_key.exists() and vinylmind.key_file(app.state.cfg.state_dir, hub.fp).exists()
+    assert set(json.loads(join)) == {"public_key", "invitation", "binding"} | ({"alg"} if hub.alg != "EdDSA" else set())
+    assert not pending_key.exists() and vinylmind.key_file(app.state.cfg.state_dir, hub.fp, hub.alg).exists()
     # the same callback again: refused, nothing changes
     again = station.get(back)
     assert again.status_code == 400 and "Not connected" in again.text and len(account.token_calls) == 1
@@ -1481,7 +2001,7 @@ def test_connect_stops_on_a_wrong_answer(station, account, case):
         account.server_url = {"url_case": hub.url.replace("http://", "HTTP://"), "url_slash": hub.url + "/",
                               "url_path": hub.url + "/v1"}[case]
     elif case == "binding_key":
-        account.sign_with = Ed25519PrivateKey.generate()
+        account.sign_with = type(account.key).generate("ML-DSA-87") if hub.alg != "EdDSA" else _Ed()
     else:
         account.omit_binding = True
     r = _connect(station, account)
@@ -1580,14 +2100,13 @@ def test_private_key_is_never_served(station, hub):
     app = station.app_
     _join(station, hub)
     pem = next(_key_dir(app).glob("*.key")).read_bytes()
-    key = serialization.load_pem_private_key(pem, password=None)
-    secret = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
-                               serialization.NoEncryption())
+    secret = base64.b64decode(b"".join(pem.splitlines()[1:-1]))[-32:]      # both kinds of key end with their seed
     pid = app.state.db.profiles()[0]["id"]
     texts = [station.get(p).content for p in ("/api/vinylmind", "/api/vinylmind/server", "/api/vinylmind/preview",
                                               f"/api/vinylmind/export?profile={pid}", "/api/profiles",
                                               "/api/settings", "/api/info")]
     texts.append(station.post("/api/vinylmind/sync").content)
+    assert station.get("/api/vinylmind").json()["joined"]["alg"] == hub.alg
     for t in texts:
         for needle in (pem, b"PRIVATE KEY", secret, _b64u(secret).encode(), secret.hex().encode()):
             assert needle not in t

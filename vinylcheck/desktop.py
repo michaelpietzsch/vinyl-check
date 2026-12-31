@@ -13,8 +13,9 @@ the process is stopped (Ctrl+C).
 
 `--selftest` starts the engine without a window, on a temporary data directory with a synthetic test side, and checks
 the API, the interface, the WebSocket, a complete analysis in the worker process, a PDF report with the bundled fonts,
-the QR code, HTTPS with the system's certificates, PortAudio (host APIs and input devices) and the window toolkit. It prints one line per check and exits with 0 (all passed) or 1. CI runs it on the
-built apps; `--output FILE` also writes the result to a file, because a windowed Windows app has no console.
+the QR code, HTTPS with the system's certificates, the signature algorithms of Vinyl-Mind, PortAudio (host APIs and
+input devices) and the window toolkit. It prints one line per check and exits with 0 (all passed) or 1. CI runs it on
+the built apps; `--output FILE` also writes the result to a file, because a windowed Windows app has no console.
 
 Analyses run in a spawned child process (jobs.py). A frozen app (PyInstaller) starts that child from its own
 executable, so `main()` calls multiprocessing.freeze_support() before anything else. Heavy modules are imported
@@ -564,6 +565,17 @@ def selftest(output: str | None = None, timeout: float = 240.0) -> int:
                 raise _Skip(f"no network ({e.reason}), certificates from {tls.source()}") from None
             return f"certificates from {tls.source()}, hub reachable"
 
+        def keys():
+            # An app without ML-DSA-87 would work, with a note in the settings: nobody would notice at the build
+            from . import signatures as sig
+            for alg in (sig.EDDSA, *([sig.MLDSA87] if sig.available(sig.MLDSA87) else [])):
+                key = sig.PrivateKey.generate(alg)
+                assert sig.verify(alg, key.public_raw, key.sign(b"self-test"), b"self-test"), alg
+            if not sig.available(sig.MLDSA87):
+                assert not getattr(sys, "frozen", False), sig.missing_reason()
+                raise _Skip(sig.missing_reason())
+            return f"Ed25519, ML-DSA-87 from {sig.implementation()}"
+
         check("health", health)
         check("interface", index)
         check("websocket", websocket)
@@ -571,6 +583,7 @@ def selftest(output: str | None = None, timeout: float = 240.0) -> int:
         check("pdf report", pdf)
         check("network access", net)
         check("https", https)
+        check("signatures", keys)
         check("audio (PortAudio)", _audio_check)
         if getattr(sys, "frozen", False) or _import_webview() is not None:
             check("window toolkit", _gui_check)
