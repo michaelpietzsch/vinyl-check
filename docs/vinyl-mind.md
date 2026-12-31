@@ -8,7 +8,7 @@ is right:
 | In the Vinyl-Mind repository | Content |
 |---|---|
 | `spec/README.md` | feature and detector versions, kinds, coefficients and the shared scaling, what a contribution contains, chain classes |
-| `spec/signing.md` | station keys, fingerprints, signed requests, signed models (JWS), with a test vector |
+| `spec/signing.md` | the two signature algorithms, station keys, fingerprints, signed requests, signed models (JWS), the change of key, with test vectors |
 | `spec/v1/features.json` | feature version 1: features in their order, the fixed shared scaling, the coefficient bound |
 | `spec/v1/contribution.schema.json`, `global-model.schema.json`, `check-report.schema.json` | the documents, as JSON schemas; `spec/v1/examples/` valid and invalid examples |
 | `docs/api.md` | the endpoints under `/v1`, their answers and error codes |
@@ -17,7 +17,8 @@ is right:
 | `docs/station-side.md` | the list of what a station implements |
 
 vinyl-check 1.1.0 implements **protocol version 1** (API `/v1`, feature version 1, `docs/connect.md`) as of the hub's
-commit `7655923`. The station's code is `vinylcheck/vinylmind.py`; a copy of `spec/v1` in `tests/vinyl_mind_spec/`
+commit `7655923`; vinyl-check 1.8.0 adds the ML-DSA-87 signatures of hub version 0.2 (below). The station's code is
+`vinylcheck/vinylmind.py` and, for the keys, `vinylcheck/signatures.py`; a copy of `spec/v1` in `tests/vinyl_mind_spec/`
 lets the tests check every document the station sends against the hub's schemas.
 
 ## Versions
@@ -40,7 +41,7 @@ the hub's canonical form (`docs/connect.md`): `https`, scheme and host in lower 
 slash (`vinylmind.canonical_url`); the settings refuse an address with a path, since a hub is served at the root of
 its host name and the account service names it in exactly this form. The specification knows only `https`; plain
 HTTP is accepted for this computer itself only, for tests and development. *Check server* asks `GET /v1/server`,
-checks that the public key matches its fingerprint, shows the fingerprint, and warns when this computer's clock is
+checks that the public keys match their fingerprints, shows the fingerprints, and warns when this computer's clock is
 more than a minute off the hub's (signed requests are refused beyond five minutes) or when the hub does not accept
 this client.
 
@@ -62,11 +63,12 @@ account (`docs/connect.md`):
   expires.
 
 The token endpoint answers `invitation`, `binding`, `server_url` and `server_fingerprint`. The station continues only
-if `server_url` is, as a string, the configured hub's canonical address and `server_fingerprint` the key that
-`GET /v1/server` presents; then it joins
+if `server_url` is, as a string, the configured hub's canonical address and `server_fingerprint` a key that
+`GET /v1/server` presents and that vouches for the one the station uses (*Signatures*, below); then it joins
 with `POST /v1/join` and the invitation and binding. A one-time code is exchanged once; when the account service
 refuses it, the user starts again. A join refused for a while (the hub's daily limit, a recording) is tried again by
-itself with the same invitation, kept in memory only. *Reconnect* makes a new key pair and goes through the flow again
+itself with the same invitation, kept in memory only. *Reconnect* makes a new key pair, never of a
+weaker algorithm than before, and goes through the flow again
 while the station stays connected with the old key; the old station is then left (and the account service
 disconnects it anyway).
 
@@ -74,13 +76,13 @@ The names of this flow (fields, paths, the callback) are kept in one place, `vin
 
 **Without an account** (a self-hosted hub): *Other ways to join* takes an invitation code from the hub's operator, or
 none (then the operator approves the station; the settings ask every few seconds). The user confirms that the shown
-fingerprint matches the one the operator publishes, and the join stops if the hub presents another key. The
+fingerprint, or one of two, matches the one the operator publishes, and the join stops if the hub presents another key. The
 configuration key `vinyl_mind_invite_url` adds a link to where the operator hands out codes.
 
 **Secrets.** The one-time code, the PKCE verifier, the device code, the invitation and the binding stay in the
 engine's memory: never stored, logged or sent to the interface, which only sees the progress (waiting, the user code,
-connected, an error). The station's private key is a file per hub in the state directory (`vinyl-mind/<hash>.key`,
-mode 600, directory 700), never in the database, a log, an export or an API answer; disconnecting deletes it.
+connected, an error). The station's private key is a file per hub in the state directory (`vinyl-mind/<hash>.key`
+for Ed25519, `<hash>.mldsa.key` for ML-DSA-87; mode 600, directory 700), never in the database, a log, an export or an API answer; disconnecting deletes it.
 
 **Disconnected by the hub.** When the hub answers `403 revoked` (the operator revoked the station; leaving is refused
 too, because the hub keeps a revoked key on record and has already deleted what the station sent) or `401
@@ -89,6 +91,45 @@ well, and the settings say so until the note is dismissed or the station connect
 their models and an adopted global model stay: they were verified against the hub's key and checked on the own
 recordings, and an unknown key may only mean that the hub started afresh with the same key. Joining a hub with another
 key drops what the old one signed.
+
+## Signatures
+
+The station signs its requests and verifies the hub's models with one of two algorithms. The key decides which; they
+are never mixed or negotiated.
+
+| | Ed25519 | ML-DSA-87 |
+|---|---|---|
+| hub | every version | from 0.2 |
+| against a quantum computer | breakable | safe as far as known (FIPS 204, the highest of its three levels) |
+| needs on the station | nothing more | the Python package `cryptography` 48 or later, or on Linux OpenSSL 3.5 or later (`libcrypto.so.3`, used directly); the desktop apps bring it along |
+| a request's signature header | 86 characters | 6170 characters |
+
+A new station takes ML-DSA-87 when the hub and the installation can do it, and Ed25519 otherwise. An installation
+that cannot says so in the settings, once the hub offers it. The library has to reproduce a known key and refuse an
+altered signature before it is used (`signatures.py`).
+
+**Changing over.** A station that joined with Ed25519 moves by itself, in the background, within a day of the hub's
+update (at once after an update of the station), as long as one of the two switches is on:
+
+1. The hub's Ed25519 key, which the station accepted when it joined, must have signed the statement that the new
+   ML-DSA-87 key is the same hub's (`succession` in `GET /v1/server`). Without it nothing is sent any more.
+2. The station asks `GET /v1/server` once with a signature header of the new size. When a proxy on the way refuses
+   it, the station keeps its old key and tries again a day later: after the change every request needs such a header,
+   and there is no way back.
+3. It makes a key, stores it next to the old one, and sends it with `PUT /v1/me/key`, signed with the old key and
+   with a proof by the new one. When the hub refuses it, the old key stays in use.
+4. The old key is deleted. If the answer got lost or the computer went off in between, the next round finds out with
+   the new key which of the two the hub knows.
+
+It stays the same station: contributions, reports, trust and models remain, and nothing is sent again.
+
+**Never back.** Only the Ed25519 key can vouch for the ML-DSA-87 key, never the other way round. A station with an
+ML-DSA-87 key accepts neither a hub that no longer shows one nor a model signed with Ed25519, and when both keys are
+shown, both have been checked: one matching fingerprint is enough. If only Ed25519 is available on the station, only
+that fingerprint is shown, because next to a forged Ed25519 key a genuine ML-DSA-87 key would prove nothing.
+
+A version before 1.8 does not find the key of a station that changed over: it reports *station key missing* and has
+to be connected again. Version 1.8 finds it again.
 
 **States** shown in the settings: connected, waiting for approval, server key changed (nothing more is sent until the
 user disconnects and connects again), station key missing, client version not accepted, server unreachable, feature
@@ -99,7 +140,8 @@ version not combined by this hub.
 | Request | When | Body |
 |---|---|---|
 | `GET /v1/server` | *Check server*, connecting, once a day while connected | none (unsigned) |
-| `POST /v1/join` | connecting | `public_key`, and `invitation` and `binding` when there are |
+| `POST /v1/join` | connecting | `public_key` and its `alg` (left out for a hub before 0.2), and `invitation` and `binding` when there are |
+| `PUT /v1/me/key` | once, changing over to ML-DSA-87 | `public_key`, `alg`, `proof` |
 | `GET /v1/me` | while waiting for approval | none |
 | `PUT /v1/profiles/{id}` | after a retraining, for each profile whose contribution changed | a contribution |
 | `DELETE /v1/profiles/{id}` | a profile was deleted or has nothing to contribute any more | none |
@@ -108,7 +150,8 @@ version not combined by this hub.
 | `PUT /v1/profiles/{id}/checks/{version}` | after checking a model, per profile with master recordings | a check report |
 | `DELETE /v1/me` | *Disconnect* | none |
 
-Every request but `GET /v1/server` is signed as `spec/signing.md` says, with a new nonce each time; bodies are compact
+Every request but `GET /v1/server` (which carries a signature only as the trial in *Signatures*, and none that anybody
+checks) is signed as `spec/signing.md` says, with a new nonce each time; bodies are compact
 JSON sent as bytes with `Content-Length`. Nothing is sent while a recording runs, and nothing at all while both
 switches are off. Failures are retried with growing pauses, and a `Retry-After` is honoured.
 
@@ -154,8 +197,8 @@ numbers, credentials. *What is sent* shows the exact documents before anything l
 The station asks for the model of its active profile's chain class (the hub falls back to the model over all classes).
 For a new candidate or published model it
 
-1. verifies the JWS with the accepted server key **before** looking at the payload (`alg` EdDSA, `typ`
-   `vinyl-mind-model+json`, `kid` the accepted fingerprint, the signature, and the payload's `server` equal to `kid`),
+1. verifies the JWS with the accepted server key **before** looking at the payload (`alg` that of the
+   key, `typ` `vinyl-mind-model+json`, `kid` the accepted fingerprint, the signature, and the payload's `server` equal to `kid`),
 2. validates it against the schema and checks that feature version, features, shared scaling and detector version are
    its own,
 3. checks it on its own master recordings, per kind and on the same recordings: the local cross-check, the global
@@ -197,9 +240,12 @@ as in version 1, `chain_margin` at its saturation), so that their constant does 
 ## Tests
 
 `tests/test_vinylmind.py` runs the station against a fake hub and a fake account service that implement the
-specification on their own: the signing test vector, JWS refusals, schema validation of every document, both sign-in
+specification on their own, once as a hub with Ed25519 only and once with both algorithms: JWS refusals, schema validation of every document, both sign-in
 flows with their error cases, the canonical server address, features that never vary (predictions unchanged),
-clipped errors, contributions, models, reports, withdrawal, revoked stations, feature version 2.
+clipped errors, contributions, models, reports, withdrawal, revoked stations, feature version 2, and the change to ML-DSA-87 with a lost
+answer, a power cut at each step, refusals and forged keys. `tests/test_signatures.py` checks the keys against the
+hub's test vectors, with every implementation of ML-DSA-87 the computer has.
 `tests/test_vinylmind_hub.py` runs the station against a real hub binary when `VINYL_MIND_BIN` names one (`go build
 -o <dir>/vinyl-mind ./cmd/vinyl-mind` in the Vinyl-Mind repository), with the account service served over HTTPS with a
-throwaway certificate; it is skipped otherwise, and `VINYL_CHECK_SKIP_HUB=1` skips it always.
+throwaway certificate; `VINYL_MIND_BIN_OLD` may name a hub before version 0.2 too, and a station is then taken over its
+update. It is skipped otherwise, and `VINYL_CHECK_SKIP_HUB=1` skips it always.

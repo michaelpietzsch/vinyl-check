@@ -5,6 +5,30 @@ All notable changes to vinyl-check are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] – unreleased
+
+### Added
+
+- **Vinyl-Mind with signatures that a quantum computer cannot forge.** The station signs what it sends, and checks what
+  it receives, with ML-DSA-87 (FIPS 204) when the server offers it. A connected station changes over by itself: it
+  makes a new key, the server takes it in place of the old one, and nothing is sent or judged again. Before, it checks
+  that the server's old key vouches for its new one, and that the longer signature gets through to the server. There
+  is no way back to the old signatures. Servers without ML-DSA-87 work as before.
+  The desktop apps contain what this needs. On Linux it takes OpenSSL 3.5 (Debian 13 and the Raspberry Pi OS based on
+  it have it; Debian 12 does not) or the Python package `cryptography` 48. Without either, the station stays with its
+  old signatures, and the settings say so.
+- *Settings → Vinyl-Mind* shows each of the server's keys with its algorithm.
+
+### Changed
+
+- On macOS and Windows vinyl-check needs the Python package `cryptography` 48 or later (Linux: still 41).
+- **Going back to an earlier version** after the station changed over: that version reports *station key missing* and
+  has to be connected again. Version 1.8 finds the key again.
+
+### Fixed
+
+- A server key's fingerprint no longer runs over the edge of the screen on a phone.
+
 ## [1.7.1] – 2026-12-28
 
 ### Fixed

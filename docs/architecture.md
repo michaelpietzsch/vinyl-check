@@ -192,7 +192,8 @@ the configuration file (`vinyl_mind_url`), so a self-hosted Vinyl-Mind can be pr
 The API between stations and Vinyl-Mind must not be usable for anything but contributing to and fetching the shared
 model. The design:
 
-- **Station identity by key pair.** When joining, the station creates an Ed25519 key pair for that server; only the
+- **Station identity by key pair.** When joining, the station creates a key pair for that server (ML-DSA-87, or Ed25519
+  where the server or the installation has nothing else; a station with an Ed25519 key changes over by itself); only the
   public key goes to the server. Every request is signed (server key, method, path, body hash, timestamp, nonce), so
   a stolen request cannot be replayed and a leak of the server's database reveals no secret that would let anyone
   impersonate a station.

@@ -461,7 +461,7 @@ lists everything that is sent.
   nothing is sent at all, and nothing is sent while a recording runs.
 - *Server* is the address of the Vinyl-Mind server, `https://` only; the project's own server is preset. A
   configuration file can preset another one (`vinyl_mind_url`), and *Reset to default* restores it. *Check server*
-  shows the server's name and the fingerprint of its key, and warns if this computer's clock is off or if the server
+  shows the server's name and the fingerprints of its keys, and warns if this computer's clock is off or if the server
   does not accept this version of vinyl-check.
 
 **Connecting (signing in).** A station joins a server once, the way a desktop app connects to an online account:
@@ -477,7 +477,7 @@ lists everything that is sent.
   the invitation code the operator gave you, or none (then the station waits until the operator approves it; the
   settings check every few seconds). *Where do I get a code?* explains it, and links to the operator's page if the
   configuration names one (`vinyl_mind_invite_url`). Before *Join*, compare the server key shown with the fingerprint
-  the operator publishes and tick the confirmation.
+  the operator publishes and tick the confirmation. If two keys are shown, one that matches is enough.
 
 Every model is checked against the server's key before it is used. *Send now* sends changed contributions and asks
 for a newer model at once. *Reconnect* connects the station again with a new key (you sign in once more; the old key
